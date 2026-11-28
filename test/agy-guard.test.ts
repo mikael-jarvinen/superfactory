@@ -34,6 +34,12 @@ test("agy's calls take the shape of the Claude tool that does the same", () => {
   // an MCP tool as Claude names it, without agy's toolSummary; the longest server name that fits
   assert.deepEqual(claudeCall("mcp_echo_add_issue_comment", { body: "hi", issue: 1, toolSummary: "x" }, ["echo"]), { tool_name: "mcp__echo__add_issue_comment", tool_input: { body: "hi", issue: 1 } });
   assert.equal((claudeCall("mcp_gh_x_pr_read", {}, ["gh", "gh-x"]) as { tool_name: string }).tool_name, "mcp__gh-x__pr_read");
+  // agy 1.5.19 keeps hyphens in MCP server names (e.g. home-assistant)
+  assert.deepEqual(
+    claudeCall("mcp_home-assistant_homeassistant__GetLiveContext", { domain: "light", toolSummary: "s" }, ["home-assistant", "factory"]),
+    { tool_name: "mcp__home-assistant__homeassistant__GetLiveContext", tool_input: { domain: "light" } },
+  );
+  assert.equal(ruling({ file: "/x/settings.json", deny: [], hooks: [], mcp: ["home-assistant", "factory"] }, "other", { name: "mcp_home-assistant_homeassistant__GetLiveContext", args: { domain: "light" } }, "/"), null);
   // Claude makes `_` of anything in a server's name outside [A-Za-z0-9_-]
   assert.equal((claudeCall("mcp_my_server_navigate", {}, ["my.server"]) as { tool_name: string }).tool_name, "mcp__my_server__navigate");
   for (const deny of ["mcp__my_server__*", "mcp__my_server", "mcp__my_server__navigate"])
