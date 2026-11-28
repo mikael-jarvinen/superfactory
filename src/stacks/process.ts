@@ -59,9 +59,7 @@ export function alive(pid: number): boolean {
   }
 }
 
-// The pid a pid file names, and whether it is still the process the file was written for; ours is
-// null when a live pid cannot be told either way. A one-line file, from before stamps, is judged
-// as it was then: a process that started after the file was written is not its.
+// A pid file's pid, and whether that is still the process it was written for (null: cannot tell).
 export function readPidFile(file: string): { pid: number; ours: boolean | null } | null {
   let lines: string[];
   try {
@@ -87,10 +85,21 @@ export function readPidFile(file: string): { pid: number; ours: boolean | null }
   }
 }
 
-// The holder a lock file names: its pid, unless that is decided to be another process now.
-export function pidFromFile(file: string): number | null {
+// What a lock file says about its holder: "gone" when there is no file, "busy" when it names no
+// pid (still being written, or unreadable), "stale" when its pid is another process now, else the
+// pid. Only a stale lock may be removed: a file read as gone or busy may be another holder's by now.
+export function lockHolder(file: string): number | "gone" | "busy" | "stale" {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? "gone" : "busy";
+  }
+  const pid = Number.parseInt(text.split("\n")[0] ?? "", 10);
+  if (!Number.isInteger(pid) || pid <= 1) return "busy";
   const r = readPidFile(file);
-  return r && r.ours !== false ? r.pid : null;
+  if (!r) return "busy";
+  return r.ours === false ? "stale" : r.pid;
 }
 
 // Whether pid started no later than file was last written (ps's etime against the mtime), or null
@@ -177,12 +186,13 @@ export const isStartStamp = (v: unknown): v is StartStamp =>
 
 export const sameStart = (a: unknown, b: StartStamp | null): boolean => isStartStamp(a) && b !== null && a.boot === b.boot && a.start === b.start;
 
-// Whether pid is still the process a stamp was recorded from. A string is the one-string form
-// state files kept before StartStamp, compared in that form.
+// A stamp as state files keep it, one string, which superfactory before StartStamp reads too.
+export const stampString = (s: StartStamp | null): string | null =>
+  s === null ? null : process.platform === "linux" ? `${s.boot}:${s.start}` : s.start;
+
+// Whether pid is still the process a state file's stamp was recorded from.
 export function stampMatches(recorded: unknown, pid: number): boolean {
-  if (typeof recorded !== "string") return sameStart(recorded, processStart(pid));
-  const s = processStart(pid);
-  return s !== null && recorded === (process.platform === "linux" ? `${s.boot}:${s.start}` : s.start);
+  return typeof recorded === "string" && recorded === stampString(processStart(pid));
 }
 
 // Alive and not a zombie, which still answers kill(pid, 0) but no signal can end further.
@@ -195,8 +205,7 @@ export function living(pid: number): boolean {
   }
 }
 
-// The process, its descendants, and anything left in its process group, as a reparented child is
-// tied to the tree only by its group. Never the caller or its parent.
+// The process, its descendants and the rest of its group; never the caller or its parent.
 function treeOf(pid: number, table: Proc[]): number[] {
   const tree = new Set([pid]);
   for (let grew = true; grew;) {
@@ -212,9 +221,7 @@ function treeOf(pid: number, table: Proc[]): number[] {
   return [...tree];
 }
 
-// TERM to what list() names, then KILL after the grace; waits are yielded to killAll or killAllAsync.
-// Pids seen are kept across polls, so a descendant reparented out of the tree still gets the KILL,
-// until gone, a zombie or a different start. A pid the table missed (forked after it) is signalled too.
+// TERM, then KILL after the grace, to what list() names and has named, while each is the same process.
 function* killing(list: (table: Proc[]) => number[], graceMs: number): Generator<number, number[], void> {
   const seen = new Map<number, string>();
   const left = () => {
@@ -238,8 +245,7 @@ function* killing(list: (table: Proc[]) => number[], graceMs: number): Generator
   return left();
 }
 
-// killing, with a wait that blocks: for a caller that is not the parent of what it kills. A parent
-// uses killAllAsync, which lets Node reap its children.
+// For a caller that is not the parent of what it kills: a parent uses killAllAsync, so Node reaps.
 export function killAll(list: (table: Proc[]) => number[], graceMs: number): number[] {
   const g = killing(list, graceMs);
   for (let r = g.next(); ; r = g.next()) {

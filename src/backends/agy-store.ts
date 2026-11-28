@@ -3,7 +3,6 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import type { StartStamp } from "../stacks/process.js";
 
 export const agyHome = () =>
   process.env.SF_AGY_HOME || join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "superfactory", "antigravity");
@@ -25,8 +24,7 @@ export const projectDir = (cwd: string) => join(transcriptsDir(), cwd.replace(/[
 export const transcriptFile = (cwd: string, sessionId: string) => join(projectDir(cwd), `${sessionId}.jsonl`);
 
 export const validId = (id: unknown): id is string => typeof id === "string" && /^agy-[0-9a-f]{12}$/.test(id);
-// The supervisor's systemd scope, without ".scope": unique to the session, so the name never comes
-// to mean another process, after a reboot included.
+// The supervisor's scope, without ".scope", unique to the session.
 export const scopeUnit = (id: string) => `sf-${id}`;
 // Whether a cgroup path is that scope's, so a state file names no other cgroup to kill.
 export const sessionCgroup = (id: string, path: unknown): path is string =>
@@ -44,11 +42,11 @@ export interface AgyState {
   cwd: string;
   // the supervisor's pid and its start stamp (stacks/process.ts), which tell it from a later process given the pid
   pid: number;
-  stamp: StartStamp | null;
+  stamp: string | null;
   // the scope's cgroup (scopeUnit), which holds agy and every process it starts; null for no scope
   cgroup?: string | null;
   agentPid: number | null;
-  agentStamp?: StartStamp | null;
+  agentStamp?: string | null;
   sessionId: string | null;
   model: string | null;
   transcript: string | null;
@@ -85,8 +83,7 @@ export function allStates(): AgyState[] {
   return ids.map(readState).filter((s): s is AgyState => s !== null);
 }
 
-// Puts a message in a session's inbox. Names sort by time, then by order within this process, so
-// one sender's messages go in the order sent.
+// Names sort by time, then by order within this process.
 let sent = 0;
 export function enqueue(id: string, text: string, from?: string): string {
   const dir = inboxDir(id);

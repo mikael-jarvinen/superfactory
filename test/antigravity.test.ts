@@ -15,9 +15,9 @@ import { permissionOutcome, READ_ONLY_KINDS, readOnly } from "../src/backends/re
 import { ConfigError, loadConfig } from "../src/config.js";
 import { hook, senderName } from "../src/hooks/wake.js";
 import { launchSpec } from "../src/launch.js";
-import { currentBoot, processStart, procStat } from "../src/stacks/process.js";
+import { currentBoot, processStart, procStat, stampString } from "../src/stacks/process.js";
 import { openWorkspace } from "../src/workspace.js";
-import { TOML, tempWorkspace, until } from "./helpers.js";
+import { TOML, mainReads, tempWorkspace, until } from "./helpers.js";
 
 // Every test here runs agy as the fake (fake-agy.ts), under a home of its own.
 const root = realpathSync(mkdtempSync(join(tmpdir(), "sf-agy-")));
@@ -210,6 +210,10 @@ test("a session outlives its start, sets its model and effort, goes idle after i
   const st = readState(id)!;
   const row = listSessions().find((s) => s.id === id)!;
   assert.ok(sessionAlive(row), "listed live");
+  if (process.platform === "linux") {
+    assert.equal(st.stamp, mainReads.stamp(st.pid), "superfactory before StartStamp reads the supervisor as up");
+    assert.equal(st.agentStamp, mainReads.stamp(st.agentPid!), "and agy");
+  }
   assert.equal(antigravityBackend.midTurn(row), false, "idle between prompts");
   assert.equal(row.name, "vera");
   assert.equal(st.model, "gemini-pro");
@@ -590,11 +594,11 @@ test("with no scope, a stale state from another boot never has its supervisor's 
   const [pgid, member] = await leaderless();
   try {
     assert.equal(procStat(member)?.pgid, pgid);
-    staleState("agy-0123456789ab", "stale", pgid, { boot: "another-boot", start: "1" });
+    staleState("agy-0123456789ab", "stale", pgid, "another-boot:1");
     assert.match(stopSaying("agy-0123456789ab"), /stale: no scope recorded, and the supervisor's pid \d+ is from another boot, so its process group is not killed/);
     assert.equal(gone(member), false, "an unrelated group was killed");
-    // a stamp in the older string form is no start recorded
-    staleState("agy-0123456789ae", "stale-old", pgid, `${currentBoot()}:1`);
+    // a stamp in no form this or an older superfactory writes
+    staleState("agy-0123456789ae", "stale-old", pgid, { boot: currentBoot(), start: "1" });
     assert.match(stopSaying("agy-0123456789ae"), /stale-old: no scope recorded, and the supervisor's pid \d+ has no start recorded/);
     assert.equal(gone(member), false, "an unrelated group was killed");
   } finally {
@@ -602,22 +606,21 @@ test("with no scope, a stale state from another boot never has its supervisor's 
   }
 });
 
-test("a state.json from before StartStamp, its stamp one string, is up only while that string is its pid's start", () => {
-  const st = processStart(process.pid)!;
-  const oneString = process.platform === "linux" ? `${st.boot}:${st.start}` : st.start;
+test("a state.json's stamp is one string, as superfactory before StartStamp kept it, up only while that is its pid's start", () => {
+  const oneString = stampString(processStart(process.pid))!;
   staleState("agy-0123456789b0", "old", process.pid, oneString);
   const row = { ...readState("agy-0123456789b0"), state: "idle" } as any;
   assert.equal(sessionAlive(row), true, "the same process");
   assert.equal(sessionAlive({ ...row, stamp: `${oneString}0` }), false, "a pid reused since, after a reboot say");
   assert.equal(sessionAlive({ ...row, stamp: "an-earlier-boot:12345" }), false);
-  assert.equal(sessionAlive({ ...row, stamp: 7 }), false, "a stamp that is neither form");
+  assert.equal(sessionAlive({ ...row, stamp: 7 }), false, "a stamp that is not a string");
   rmSync(sessionDir("agy-0123456789b0"), { recursive: true, force: true });
 });
 
 test("with no scope and no boot id, the supervisor's group is never killed", { skip: process.platform !== "linux" }, () => withBoot("", async () => {
   const [pgid, member] = await leaderless();
   try {
-    staleState("agy-0123456789af", "bootless", pgid, { boot: null, start: "Sat Nov 28 10:00:00 2026" });
+    staleState("agy-0123456789af", "bootless", pgid, "Sat Nov 28 10:00:00 2026");
     assert.match(stopSaying("agy-0123456789af"), /bootless: no scope recorded, and the supervisor's pid \d+ cannot be told from another boot's on this platform/);
     assert.equal(gone(member), false, "an unrelated group was killed");
   } finally {
@@ -632,10 +635,10 @@ test("with no scope, in the boot the supervisor recorded, the stamp match decide
   await until("the second group", () => existsSync(join(root, "up.pids")) && readFileSync(join(root, "up.pids"), "utf8").trim().split(/\s+/).length === 2);
   const [upPid, member] = readFileSync(join(root, "up.pids"), "utf8").trim().split(/\s+/).map(Number) as [number, number];
   try {
-    staleState("agy-0123456789ac", "orphaned", gonePid, { boot: "boot-b", start: "Sat Nov 28 10:00:00 2026" });
+    staleState("agy-0123456789ac", "orphaned", gonePid, "boot-b:1");
     assert.equal(stopSaying("agy-0123456789ac"), "", "nothing to say when the group is the session's");
     await until("the left tool killed", () => gone(orphan));
-    staleState("agy-0123456789ad", "reused", upPid, { boot: "boot-b", start: "1" });
+    staleState("agy-0123456789ad", "reused", upPid, "boot-b:1");
     assert.match(stopSaying("agy-0123456789ad"), /reused: no scope recorded, and the supervisor's pid \d+ is another process's now, so its process group is not killed/);
     assert.equal(gone(member), false, "an unrelated group was killed");
     assert.equal(gone(upPid), false, "an unrelated process was killed");

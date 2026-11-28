@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Session } from "../fleet.js";
 import { claudeEnv, detachedScoped } from "../scope.js";
-import { cgroupProcs, currentBoot, isStartStamp, killAll, killTree, living, logTail, processStart, sameStart, spawnDetached, stampMatches } from "../stacks/process.js";
+import { cgroupProcs, currentBoot, killAll, killTree, living, logTail, processStart, spawnDetached, stampMatches, stampString } from "../stacks/process.js";
 import { die, sleep } from "../util.js";
 import type { AgentBackend, LaunchSpec } from "./backend.js";
 import { allStates, type AgyState, enqueue, inbox, newId, projectDir, readState, scopeUnit, sessionCgroup, sessionDir, transcriptsDir, validId, writeJson } from "./agy-store.js";
@@ -80,15 +80,13 @@ export function startSupervisor(cwd: string, args: string[], env: NodeJS.Process
   const dir = sessionDir(id);
   mkdirSync(dir, { recursive: true });
   const log = join(dir, "supervisor.log");
-  // A scope of its own: unscoped it would stay in its caller's cgroup, a scheduler job's say, and
-  // die with it; and the scope is what ends every process of the session, agy's tools included.
+  // its own scope, so it outlives its caller's cgroup, and a stop ends every process of the session
   const [bin, argv] = detachedScoped(process.execPath, [SUPERVISOR, "--id", id, ...args], process.platform, scopeUnit(id));
   const pid = spawnDetached([bin, ...argv], { log, cwd, env: claudeEnv(env), what: "the Antigravity supervisor" });
   const tail = () => {
     const t = logTail(log);
     return t ? `; its log ends:\n${t}` : "";
   };
-  // Up once the first prompt has gone; a supervisor that dies silently fails the start at once.
   for (const end = Date.now() + waitMs; Date.now() < end; sleep(200)) {
     const st = readState(id);
     if (st?.state === "failed") die(`the Antigravity session did not start: ${st.error ?? "no reason given"} (log: ${log})`);
@@ -101,13 +99,13 @@ export function startSupervisor(cwd: string, args: string[], env: NodeJS.Process
 // Why the supervisor's pid no longer names its process group, or null; a group's number is not
 // reused while it has a member, within one boot.
 function notOurGroup(st: AgyState): string | null {
-  if (!isStartStamp(st.stamp)) return "has no start recorded";
+  if (typeof st.stamp !== "string") return "has no start recorded";
   const boot = currentBoot();
-  if (!boot) return "cannot be told from another boot's on this platform";
-  if (st.stamp.boot !== boot) return "is from another boot";
+  if (process.platform !== "linux" || !boot) return "cannot be told from another boot's on this platform";
+  if (!st.stamp.startsWith(`${boot}:`)) return "is from another boot";
   try {
     const now = processStart(st.pid);
-    return now === null || sameStart(st.stamp, now) ? null : "is another process's now";
+    return now === null || stampString(now) === st.stamp ? null : "is another process's now";
   } catch {
     return "has a start that cannot be read";
   }
@@ -147,8 +145,7 @@ export function stopSession(id: string, remove: boolean): void {
   }
 }
 
-// Tells each message that never reached the session, and keeps it in the transcript. stderr, as a
-// stop can run inside the wake hook, whose stdout is its answer.
+// To stderr: a stop can run in the wake hook, whose stdout is its answer.
 function dropUndelivered(id: string): void {
   const left = inbox(id);
   if (!left.length) return;

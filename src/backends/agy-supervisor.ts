@@ -6,7 +6,7 @@ import { AcpError, AcpPeer, PROTOCOL_VERSION } from "./acp.js";
 import { agyBin, agySettingsFile, type AgyState, enqueue, FIRST_PROMPT, inbox, inboxDir, scopeUnit, sessionCgroup, sessionDir, transcriptFile, validId, writeJson } from "./agy-store.js";
 import { agyHookMissing, HOOK_LOG_ENV, hookDecisions, loadRules, MCP_ENV, PROJECT_ENV, type Rules, ruling, RULES_ENV } from "./agy-guard.js";
 import { permissionOutcome, readOnly } from "./read-only.js";
-import { cgroupProcs, killAllAsync, killTreeAsync, ownCgroup, processStart } from "../stacks/process.js";
+import { cgroupProcs, killAllAsync, killTreeAsync, ownCgroup, processStart, stampString } from "../stacks/process.js";
 
 export interface SupervisorSpec {
   id: string;
@@ -169,7 +169,7 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
   const cgroup = sessionCgroup(spec.id, cg) ? cg : null;
   const st: AgyState = {
     id: spec.id, name: spec.name, kind: "background", backend: "antigravity", state: "starting", status: "busy", cwd: spec.cwd,
-    pid: process.pid, stamp: processStart(process.pid), cgroup, agentPid: null, sessionId: null, model: spec.model ?? null, transcript: null,
+    pid: process.pid, stamp: stampString(processStart(process.pid)), cgroup, agentPid: null, sessionId: null, model: spec.model ?? null, transcript: null,
     startedAt: Date.now(), updatedAt: iso(),
   };
   const save = (patch: Partial<AgyState> = {}) => {
@@ -183,8 +183,7 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
   let child: ChildProcess | null = null;
   // Resolved once agy has exited and Node has reaped it, or at once when it never started.
   let agyExited: Promise<void> = Promise.resolve();
-  // Kills everything in the session but the supervisor. Async, so Node reaps agy while it waits and
-  // no zombie is waited on. Returns the pids still living after the KILL.
+  // everything in the session but the supervisor; the pids left after the KILL
   const killSession = async (graceMs: number): Promise<number[]> => {
     const left = cgroup ? await killAllAsync(() => cgroupProcs(cgroup), graceMs) : await killTreeAsync(process.pid, graceMs);
     await Promise.race([agyExited, new Promise((r) => setTimeout(r, 1000))]);
@@ -212,9 +211,8 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
   };
   const fail = (why: string) => finish({ state: "failed", error: why }, 1);
 
-  // Messages not yet in the inbox (the first prompt); an end puts them there, so none is lost unsaid.
+  // prompts not yet in the inbox, which an end puts there in its own save
   const queue: { text: string; from: string }[] = [];
-  // Written in the same save as the end, so a reader that sees it ended sees these.
   function undelivered(): { undelivered?: string[] } {
     try {
       for (const m of queue.splice(0)) enqueue(spec.id, m.text, m.from);
@@ -281,7 +279,7 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     if (stopping) finish({ state: "stopped" }, 0);
     else fail(`agy exited on its own (${sig ?? `code ${code}`})`);
   });
-  save({ agentPid: child.pid ?? null, agentStamp: child.pid === undefined ? null : processStart(child.pid) });
+  save({ agentPid: child.pid ?? null, agentStamp: child.pid === undefined ? null : stampString(processStart(child.pid)) });
 
   const acpLog = join(dir, "acp.jsonl");
   const peer = new AcpPeer(child.stdin!, child.stdout!, (d, line) => appendFileSync(acpLog, `{"at":"${iso()}","dir":"${d}","m":${line}}\n`));
@@ -320,8 +318,7 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
       throw new Error(`${m} is not offered by this client`);
     });
 
-  // agy reports a call in_progress before it asks and again after a denial, so only an end counts
-  // as having run (tripped).
+  // only an end counts as run: agy reports in_progress before it asks and after a denial
   const seen = (id: string, kind: unknown, status: unknown, output?: unknown) => {
     const prev = calls.get(id);
     const c: CallSeen = { kind: stricterKind(prev, kind), asked: prev?.asked ?? false, allowed: prev?.allowed ?? false, ...(prev?.input ? { input: prev.input } : {}) };

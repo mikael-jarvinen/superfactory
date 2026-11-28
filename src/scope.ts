@@ -1,5 +1,5 @@
-// On Linux, every claude call the fleet makes (but doctor's `claude auth status`) runs in a scope
-// of its own under agents.slice, for the reason in agents' factory/daemon.mjs. No bare-exec fallback.
+// On Linux, every claude call the fleet makes but doctor's runs in a scope of its own under
+// agents.slice: unscoped, it would be in its caller's unit, which systemd-oomd kills whole.
 import { claudeBin } from "./claude-bin.js";
 import { procStat } from "./stacks/process.js";
 import { die, type RunResult } from "./util.js";
@@ -9,9 +9,8 @@ import { die, type RunResult } from "./util.js";
 export const SCOPE = ["--user", "--scope", "--collect", "--slice=agents.slice", "--quiet", "-p", "ManagedOOMPreference=avoid", "--"];
 const SCOPE_FAILED = /^(Failed to (start transient scope unit|connect to .*bus|create bus connection)|Unknown assignment)/;
 
-// A job run's calls leave its cgroup for their scopes, so the leftovers reaper finds them by name:
-// factory-job-<label>-<the run's process group>-<pid>-<n>.scope. FACTORY_JOB never reaches claude
-// (claudeEnv), so a session or supervisor a run starts does not name its own calls after the run.
+// The leftovers reaper finds a job run's calls by their scopes' names. claudeEnv drops FACTORY_JOB,
+// so a session a run starts does not name its own calls after the run.
 export const JOB_ENV = "FACTORY_JOB";
 export const jobUnitPrefix = (label: string, pgid: number) => `factory-job-${label.replace(/[^A-Za-z0-9_.:-]/g, "_")}-${pgid}-`;
 let jobCalls = 0;
@@ -27,9 +26,8 @@ export function claudeScoped(argv: string[], platform: NodeJS.Platform = process
   return platform === "linux" ? ["systemd-run", [...jobUnit(env), ...SCOPE, claudeBin(), ...argv]] : [claudeBin(), argv];
 }
 
-// Runs a process that outlives its caller (an Antigravity supervisor) in a scope of its own. It
-// never takes a job run's name, or the reaper would kill it when that run ends. In --scope mode
-// systemd-run execs in place, so the pid spawned is the process's own.
+// A process that outlives its caller, in a scope never named after a job run (the reaper would kill
+// it when that run ends). systemd-run --scope execs in place, so the pid spawned is the process's.
 export function detachedScoped(bin: string, argv: string[], platform: NodeJS.Platform = process.platform, unit?: string): [string, string[]] {
   return platform === "linux" ? ["systemd-run", [...(unit ? [`--unit=${unit}`] : []), ...SCOPE, bin, ...argv]] : [bin, argv];
 }

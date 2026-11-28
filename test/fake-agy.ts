@@ -30,12 +30,9 @@
 //   "hook-mcp <tool> <json>" agy's mcp_<tool> with those arguments, put to the client after agy's
 //                hooks
 //   "silent-fail" agy's run_command, run without asking, that fails with an empty output
-// A hook-* call runs the PreToolUse hooks of agy's hooks file (SF_AGY_HOOKS) first, as agy 1.5.19
-// does: each command with the event on stdin, and a deny fails the call in_progress, unasked, with
-// "tool call denied by pre-tool hook: <reason>".
 //   anything     answered "echo: <text>"
-// FAKE_AGY_LOG names a file each request it gets is appended to, as JSON lines, after a first
-// {env} line with the supervisor's SF_AGY_RULES and SF_AGY_PROJECT. FAKE_AGY_AUTH=0
+// A hook-* call runs SF_AGY_HOOKS's PreToolUse hooks first, and a deny fails it unasked, as in agy 1.5.19.
+// FAKE_AGY_LOG names a file each request it gets is appended to, as JSON lines after an {env} one. FAKE_AGY_AUTH=0
 // answers every session method "Authentication required". FAKE_AGY_NO_SYSTEM=1 leaves out the
 // system-prompt capability. FAKE_AGY_MODE is the mode a session starts in. FAKE_AGY_LEGACY_MODES=1
 // reports the mode in the older modes field, set with session/set_mode, and not as a config
