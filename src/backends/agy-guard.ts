@@ -25,9 +25,15 @@ export interface ClaudeCall {
 
 const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
 
-// A server's name in agy's `mcp_<server>_<tool>`, and in Claude's `mcp__<server>__<tool>`.
-const mcpKey = (server: string) => server.replace(/[^A-Za-z0-9]/g, "_");
+// A server's name in agy's `mcp_<server>_<tool>` (agy 1.5.19 keeps hyphens, e.g.
+// `mcp_home-assistant_<tool>`, while older/other sanitizers may turn them into `_`), and in
+// Claude's `mcp__<server>__<tool>`.
 const claudeKey = (server: string) => server.replace(/[^A-Za-z0-9_-]/g, "_");
+const mcpKeys = (server: string) => {
+  const kept = claudeKey(server);
+  const under = server.replace(/[^A-Za-z0-9]/g, "_");
+  return kept === under ? [kept] : [kept, under];
+};
 
 // Antigravity's built-in orchestration/bookkeeping tools that complete without asking permission.
 // Any tool a subagent runs still executes under the parent session's PreToolUse hook (SF_AGY_RULES).
@@ -49,10 +55,18 @@ export function claudeCall(name: string, args: Record<string, unknown>, mcp: rea
     return name === "list_resources" ? { tool_name: "ListMcpResourcesTool", tool_input: { server } } : { tool_name: "ReadMcpResourceTool", tool_input: { server, uri: args.Uri } };
   }
   if (name.startsWith("mcp_")) {
-    const s = mcp.filter((m) => name.startsWith(`mcp_${mcpKey(m)}_`)).sort((a, b) => b.length - a.length)[0];
-    if (s === undefined) return { refused: `${name} is not a tool of an MCP server ${given(mcp)}` };
+    let best: { server: string; prefix: string } | undefined;
+    for (const m of mcp) {
+      for (const k of mcpKeys(m)) {
+        const prefix = `mcp_${k}_`;
+        if (name.startsWith(prefix) && (!best || prefix.length > best.prefix.length)) {
+          best = { server: m, prefix };
+        }
+      }
+    }
+    if (best === undefined) return { refused: `${name} is not a tool of an MCP server ${given(mcp)}` };
     const { toolSummary: _, ...input } = args;
-    return { tool_name: `mcp__${claudeKey(s)}__${name.slice(`mcp_${mcpKey(s)}_`.length)}`, tool_input: input };
+    return { tool_name: `mcp__${claudeKey(best.server)}__${name.slice(best.prefix.length)}`, tool_input: input };
   }
   if (/fetch|url/.test(name)) {
     const url = str(args.Url) ?? str(args.url) ?? str(args.URL);
