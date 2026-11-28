@@ -6,6 +6,8 @@ import { recordAllowClose } from "./allow-close.js";
 import { followInbox } from "./board/inbox.js";
 import { markHandledMany, queueCards as waitingCards, queueTrouble } from "./board/queue.js";
 import { boardLine, runBoard, startBoard, stopBoard } from "./board/server.js";
+import { serveMcp } from "./mcp.js";
+import { listPages, pageUrl, publishPage, removePage } from "./pages/store.js";
 import { doctor } from "./doctor.js";
 import { agentOrDie, builderLeft, byRole, findSession, fleetLines, owedNote, owesSession, lead, listing, type Session, stopSession, stopWorktree, waitForName } from "./fleet.js";
 import { Unreachable } from "./remote.js";
@@ -976,13 +978,55 @@ function cmdHandled(ws: Workspace, argv: string[]) {
 }
 
 function cmdBoard(ws: Workspace, argv: string[]) {
-  const { v } = args("board", argv, { stop: { type: "boolean" }, serve: { type: "boolean" }, inbox: { type: "boolean" }, once: { type: "boolean" } }, [0, 0]);
+  const { v } = args("board", argv, { stop: { type: "boolean" }, serve: { type: "boolean" }, inbox: { type: "boolean" }, once: { type: "boolean" }, jsonl: { type: "boolean" } }, [0, 0]);
   if ([v.stop, v.serve, v.inbox].filter(Boolean).length > 1) throw new UsageError("board: give one of --stop, --serve or --inbox");
   if (v.once && !v.inbox) throw new UsageError("board: --once goes with --inbox");
-  if (v.inbox) followInbox(ws, undefined, !!v.once);
+  if (v.jsonl && !v.inbox) throw new UsageError("board: --jsonl goes with --inbox");
+  if (v.inbox) followInbox(ws, undefined, !!v.once, !!v.jsonl);
   else if (v.serve) runBoard(ws);
   else if (v.stop) stopBoard(ws);
   else startBoard(ws);
+}
+
+async function cmdMcp(ws: Workspace, argv: string[]): Promise<number> {
+  const { v } = args("mcp", argv, { agent: { type: "string" }, "from-host": { type: "string" } }, [0, 0]);
+  const agent = str(v.agent);
+  if (!agent) throw new UsageError("mcp: --agent <name> is required");
+  await serveMcp(ws, agent, str(v["from-host"]));
+  return 0;
+}
+
+function cmdPage(ws: Workspace, argv: string[]): number {
+  const [sub, ...rest] = argv;
+  if (sub === "publish") {
+    const { v, p } = args("page publish", rest, {
+      title: { type: "string" },
+      author: { type: "string" },
+      asset: { type: "string", multiple: true },
+    }, [2, 2]);
+    const assets = (v.asset as unknown as string[] | undefined) ?? [];
+    const { url } = publishPage(ws, { slug: p[0] as string, file: p[1] as string, title: str(v.title), author: str(v.author), assets });
+    console.log(url);
+    return 0;
+  }
+  if (sub === "list") {
+    args("page list", rest, {}, [0, 0]);
+    const pages = listPages(ws);
+    if (!pages.length) {
+      console.log("no pages published");
+      return 0;
+    }
+    for (const pg of pages)
+      console.log(`${pg.slug.padEnd(28)} ${pg.updatedAt.slice(0, 16)}  ${(pg.author ?? "-").padEnd(10)} ${pg.title}  ${pageUrl(ws, pg.slug)}`);
+    return 0;
+  }
+  if (sub === "remove") {
+    const { p } = args("page remove", rest, {}, [1, 1]);
+    const removed = removePage(ws, p[0] as string);
+    console.log(removed ? `removed ${p[0]}` : `no page named ${p[0]}`);
+    return removed ? 0 : 1;
+  }
+  throw new UsageError("page: usage: factory page publish <slug> <html-file> [--title T] [--author A] [--asset F...] | list | remove <slug>");
 }
 
 function cmdMessages(ws: Workspace, argv: string[]) {
@@ -1142,6 +1186,8 @@ const COMMANDS: Record<string, (ws: Workspace, argv: string[]) => number | void 
   "handled": cmdHandled,
   "messages": cmdMessages,
   "board": cmdBoard,
+  "mcp": cmdMcp,
+  "page": cmdPage,
   "pr-ready": cmdPrReady,
   "pr-send": cmdPrSend,
   "pr-wait": cmdPrWait,

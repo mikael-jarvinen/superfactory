@@ -27,7 +27,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import type { Host } from "./config.js";
+import type { Host, PrimaryHost } from "./config.js";
 import { validKey } from "./state.js";
 import type { Session } from "./fleet.js";
 import { LISTING_TIMEOUT_MS } from "./backends/claude.js";
@@ -267,4 +267,30 @@ export function serveCheckout(ws: Workspace, me: string, key: string): Served {
 export function probe(h: Host): string | null {
   const r = ask(() => listed(h, callSync(h, "GET", "/agents")));
   return r instanceof Unreachable ? r.why : null;
+}
+
+const asPrimaryHost = (p: PrimaryHost): Host => ({
+  name: "primary",
+  url: p.url,
+  tokenFile: p.tokenFile,
+  hashFiles: p.hashFiles,
+  gitOver: "https",
+  ssh: "",
+});
+
+// Relay a message from a worker host's session to any agent through the primary daemon.
+export function primaryMessage(p: PrimaryHost, from: string, to: string, text: string): { ok: boolean; text?: string; error?: string } {
+  const r = callSync(asPrimaryHost(p), "POST", "/message", { from, to, text }, 70_000);
+  return {
+    ok: r.body.ok !== false,
+    ...(typeof r.body.text === "string" ? { text: r.body.text } : {}),
+    ...(typeof r.body.error === "string" ? { error: r.body.error } : {}),
+  };
+}
+
+// List fleet status from the primary daemon, for a worker host's ListAgents tool.
+export function primaryFleet(p: PrimaryHost): string[] {
+  const r = callSync(asPrimaryHost(p), "GET", "/fleet", undefined, 15_000);
+  if (!Array.isArray(r.body.lines)) throw new Unreachable("primary", "its /fleet reply has no lines list");
+  return r.body.lines.map(String);
 }

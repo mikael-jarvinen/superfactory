@@ -16,6 +16,8 @@ export interface LaunchSpec {
   // The file installSettings wrote, or null for a backend that takes no settings file.
   settings: string | null;
   addDirs: string[];
+  workspace?: string;
+  host?: string;
   remoteControl?: string;
   mcpConfig?: string;
   model?: string;

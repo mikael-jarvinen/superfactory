@@ -224,7 +224,8 @@ export class TranscriptUsage {
   // whoever's sessions wrote it, and on each host, as of its last read with `all` (refresh).
   account(since: number): Read[] {
     const out: Read[] = [];
-    for (const base of new Set(BACKENDS.map((n) => backend(n).transcriptsDir()))) {
+    const active = BACKENDS.filter((n) => n !== "antigravity" || !!process.env.SF_AGY_HOME || !process.env.CLAUDE_CONFIG_DIR);
+    for (const base of new Set(active.map((n) => backend(n).transcriptsDir()))) {
       let dirs: string[] = [];
       try {
         dirs = readdirSync(base);
@@ -318,16 +319,30 @@ export class TranscriptUsage {
         return;
       }
     }
-    if (!(line.includes('"usage"') && line.includes('"assistant"'))) return;
+    if (!(line.includes('"usage"') && (line.includes('"assistant"') || line.includes('"turn-end"')))) return;
     let d: Record<string, any>;
     try {
       d = JSON.parse(line.toString("utf8"));
     } catch {
       return;
     }
-    const u = d.message?.usage;
     const at = time(d.timestamp);
-    if (d.type !== "assistant" || !u || Number.isNaN(at)) return;
+    if (Number.isNaN(at)) return;
+    if (d.type === "turn-end" && d.usage && typeof d.usage === "object") {
+      const u = d.usage as Record<string, unknown>;
+      const tokens = {
+        input: num(u.inputTokens ?? u.input_tokens),
+        output: num(u.outputTokens ?? u.output_tokens),
+        cache_read: num(u.cachedReadTokens ?? u.cache_read_input_tokens),
+        cache_write: num(u.cachedWriteTokens ?? u.cache_creation_input_tokens),
+      };
+      if (tokens.input + tokens.output + tokens.cache_read + tokens.cache_write === 0) return;
+      const model = typeof d.model === "string" ? d.model : null;
+      st.calls.push({ at, id: "", model, tokens, write_1h: 0 });
+      return;
+    }
+    const u = d.message?.usage;
+    if (d.type !== "assistant" || !u) return;
     const id = String(d.message?.id ?? d.requestId ?? d.uuid ?? "");
     const q = d.quotaLimits;
     if (q?.rateLimitType === "seven_day" && q.status === "rejected" && num(q.resetsAt) > 0) st.hits.push({ at, resets: num(q.resetsAt) * 1000 });

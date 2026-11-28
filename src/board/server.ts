@@ -29,6 +29,7 @@ import { isScheduler } from "../scheduler/state.js";
 import { isTrackerApi, servesTrackerApi, trackerApi, trackerSummary } from "../tickets/api.js";
 import { enabled as trackerEnabled } from "../tickets/store.js";
 import { enabled as wikiEnabled } from "../wiki/store.js";
+import { listPages, pageUrl, readPageFile, renderPagesIndex } from "../pages/store.js";
 
 // The board: a read-only picture of the fleet at `/`, the thread between the human and the lead
 // at `/messages`, and how long items spend in each state at `/analytics` (analytics.ts). `/api` and
@@ -459,6 +460,8 @@ const TYPES: Record<string, string> = {
   ".gif": "image/gif",
   ".webp": "image/webp",
   ".ico": "image/x-icon",
+  ".pdf": "application/pdf",
+  ".json": "application/json; charset=utf-8",
 };
 const PAGES: Record<string, string> = { "/": "board.html", "/messages": "messages.html", "/analytics": "analytics.html", "/github": "github.html" };
 // The analytics read every transcript the fleet wrote, so one report serves every request for this long.
@@ -690,6 +693,23 @@ export function serve(ws: Workspace, opts: ServeOptions = {}): Promise<Board> {
     if (path === "/api/github") {
       traffic.refresh()?.catch(() => {});
       return json(res, 200, { at: clock(), ...githubView(ws, traffic, new URL(req.url ?? "/", "http://board").searchParams) });
+    }
+    if (path === "/api/pages") {
+      return json(res, 200, { pages: listPages(ws).map((p) => ({ ...p, url: pageUrl(ws, p.slug) })) });
+    }
+    if (path === "/pages" || path === "/pages/") {
+      return send(res, 200, renderPagesIndex(ws), "text/html; charset=utf-8");
+    }
+    if (path.startsWith("/pages/")) {
+      const rest = path.slice("/pages/".length).replace(/\/+$/, "");
+      const parts = rest.split("/");
+      if (parts.length === 1 || parts.length === 2) {
+        const slug = parts[0] as string;
+        const file = parts[1] || "index.html";
+        const data = readPageFile(ws, slug, file);
+        if (data) return send(res, 200, data, TYPES[extname(file)] ?? "application/octet-stream");
+      }
+      return send(res, 404, "not found", "text/plain; charset=utf-8");
     }
     if (isTrackerApi(path)) {
       replyTracker(res, trackerApi(ws, "GET", req.url ?? "/"));

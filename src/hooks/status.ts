@@ -40,12 +40,12 @@ export const armText = (ws: Workspace) =>
   `If it exits non-zero, it says why (another holder has the inbox, or the lock is broken): do not run it again, and tell ${ws.config.human.name} either way, since a holder you did not start may be one whose output nobody reads. ` +
   `No timeout and no re-arm on a timer. Then carry on with whatever you were doing.`;
 
-const idleText = (work: string[]) =>
+export const idleText = (work: string[]) =>
   `There is work waiting while you go idle:\n` +
   work.map((w) => `  - ${w}`).join("\n") +
   `\nDispatch it, run the review, or record why it must wait (\`factory state <TICKET> blocked\`), then stop again.`;
 
-const EVENT_WORDS: Record<string, string> = {
+export const EVENT_WORDS: Record<string, string> = {
   SessionStart: "starting", UserPromptSubmit: "reading", PostToolUse: "thinking",
   Stop: "idle", PreCompact: "compacting", SessionEnd: "offline",
 };
@@ -53,7 +53,7 @@ const EVENT_WORDS: Record<string, string> = {
 const TOOL_WORDS: Record<string, string> = {
   Read: "reading", Grep: "reading", Glob: "reading", LS: "reading",
   Edit: "editing", Write: "editing", MultiEdit: "editing", NotebookEdit: "editing",
-  Agent: "delegating", Task: "delegating",
+  Agent: "delegating", Task: "delegating", invoke_subagent: "delegating",
   WebFetch: "researching", WebSearch: "researching",
   ListAgents: "checking the team", Monitor: "listening", TaskStop: "stopping a job",
   ToolSearch: "thinking", Skill: "working", Artifact: "publishing",
@@ -79,11 +79,12 @@ const MCP_WORDS: [string, string][] = [
   ["atlassian", "checking Jira"], ["slack", "checking Slack"], ["playwright", "using the browser"], ["chrome", "using the browser"],
 ];
 
-function wordsForTool(ws: Workspace, messageTool: string | null, name: string, input: Record<string, unknown>): string {
-  if (name === messageTool) {
+export function wordsForTool(ws: Workspace, messageTool: string | null, name: string, input: Record<string, unknown>): string {
+  if (name === messageTool || name === "mcp__factory__SendMessage" || name === "mcp_factory_SendMessage") {
     const to = String(input.to ?? "").replace(/\s*\[.*$/, "").trim();
     return to && to !== "main" ? `messaging ${capitalize(to)}` : "messaging";
   }
+  if (name === "mcp__factory__ListAgents" || name === "mcp_factory_ListAgents") return "checking the team";
   if (name === "PushNotification") return `notifying ${ws.config.human.name}`;
   if (name === "Bash") {
     const cmd = String(input.command ?? "");
@@ -94,6 +95,24 @@ function wordsForTool(ws: Workspace, messageTool: string | null, name: string, i
     return MCP_WORDS.find(([k]) => low.includes(k))?.[1] ?? "using a tool";
   }
   return TOOL_WORDS[name] ?? "working";
+}
+
+export function writeStatus(
+  ws: Workspace,
+  agent: string,
+  data: { words: string; event: string; transcript?: string | null; session?: string | null },
+): void {
+  mkdirSync(ws.runDir, { recursive: true });
+  const file = statusFile(ws, agent);
+  const tmp = `${file}.${process.pid}`;
+  writeFileSync(tmp, JSON.stringify({
+    t: Date.now() / 1000,
+    words: data.words,
+    event: data.event,
+    transcript: data.transcript ?? null,
+    session: data.session ?? null,
+  }));
+  renameSync(tmp, file);
 }
 
 interface Event {
@@ -116,11 +135,7 @@ function status(argv: string[], input: string, workspace: string | undefined): H
   const messageTool = backend(ws.config.agents.find((a) => a.name === agent)?.backend ?? "claude").messageTool;
   const words = ev === "PreToolUse" ? wordsForTool(ws, messageTool, d.tool_name ?? "", d.tool_input ?? {}) : EVENT_WORDS[ev];
   if (!words) return { code: 0 };
-  mkdirSync(ws.runDir, { recursive: true });
-  const file = statusFile(ws, agent);
-  const tmp = `${file}.${process.pid}`;
-  writeFileSync(tmp, JSON.stringify({ t: Date.now() / 1000, words, event: ev, transcript: d.transcript_path ?? null, session: d.session_id ?? null }));
-  renameSync(tmp, file);
+  writeStatus(ws, agent, { words, event: ev, transcript: d.transcript_path ?? null, session: d.session_id ?? null });
   if (ev === "Stop" && values.inbox && !d.stop_hook_active) {
     const reasons: string[] = [];
     if (!inboxHeld(ws)) reasons.push(armText(ws));

@@ -20,7 +20,9 @@ export const START_WAIT_MS = 60_000;
 // Remote control, autocompact and permission mode have no ACP counterpart: every call is put to
 // the supervisor whatever the mode, and `agy acp` takes no remote-control flag.
 function launchArgs(spec: LaunchSpec): string[] {
-  const args = ["--name", spec.name];
+  const args = ["--name", spec.name, "--role", spec.role];
+  if (spec.workspace) args.push("--workspace", spec.workspace);
+  if (spec.host) args.push("--from-host", spec.host);
   if (spec.settings) args.push("--settings", spec.settings);
   for (const d of spec.addDirs) args.push("--add-dir", d);
   if (spec.model) args.push("--model", spec.model);
