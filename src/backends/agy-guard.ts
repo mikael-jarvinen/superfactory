@@ -29,6 +29,13 @@ const str = (v: unknown): string | null => (typeof v === "string" && v ? v : nul
 const mcpKey = (server: string) => server.replace(/[^A-Za-z0-9]/g, "_");
 const claudeKey = (server: string) => server.replace(/[^A-Za-z0-9_-]/g, "_");
 
+// Antigravity's built-in orchestration/bookkeeping tools that complete without asking permission.
+// Any tool a subagent runs still executes under the parent session's PreToolUse hook (SF_AGY_RULES).
+export const INTERNAL_TOOLS = new Set([
+  "invoke_subagent", "define_subagent", "manage_subagents", "send_message",
+  "manage_task", "update_steps", "schedule",
+]);
+
 // agy's call as the Claude tool that does the same, a refusal, or null for no counterpart, by name
 // and arguments (the hook gets no kind). agy 1.5.19 has no move, delete or URL-reading tool.
 export function claudeCall(name: string, args: Record<string, unknown>, mcp: readonly string[] = []): ClaudeCall | { refused: string } | null {
@@ -87,7 +94,7 @@ export interface Rules {
   mcp: string[];
 }
 
-export function loadRules(file: string, mcpConfig?: string): Rules {
+export function loadRules(file: string, mcpConfig?: string, extraMcp: readonly string[] = []): Rules {
   const s = JSON.parse(readFileSync(file, "utf8")) as { permissions?: { deny?: unknown }; hooks?: { PreToolUse?: { matcher?: string; hooks?: { command?: string }[] }[] } };
   const deny = Array.isArray(s.permissions?.deny) ? s.permissions.deny.filter((r): r is string => typeof r === "string") : [];
   const hooks: Hook[] = [];
@@ -101,7 +108,8 @@ export function loadRules(file: string, mcpConfig?: string): Rules {
       const m = g.matcher ?? "";
       hooks.push({ matcher: new RegExp(m === "" || m === "*" ? ".*" : `^(?:${m})$`), name, argv: w.slice(at + 2), ...(ws >= 0 && ws < at ? { workspace: w[ws + 1] } : {}) });
     }
-  return { file, deny, hooks, mcp: mcpServerNames(mcpConfig) };
+  const mcp = [...new Set([...mcpServerNames(mcpConfig), ...extraMcp.filter(Boolean)])];
+  return { file, deny, hooks, mcp };
 }
 
 const globRe = (g: string, star: string) => g.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*\*\/?|\*/g, (m) => (m === "*" ? star : ".*"));
@@ -203,6 +211,7 @@ export function ruling(rules: Rules, kind: unknown, input: { name: string; args:
 export const RULES_ENV = "SF_AGY_RULES";
 export const PROJECT_ENV = "SF_AGY_PROJECT";
 export const MCP_ENV = "SF_AGY_MCP";
+export const BUILTIN_MCP_ENV = "SF_AGY_BUILTIN_MCP";
 export const HOOK_LOG_ENV = "SF_AGY_HOOK_LOG";
 
 // What `factory hook agy` decided, a JSON line by agy's tool call id, for the supervisor's tripwire.
@@ -272,7 +281,8 @@ export function agyHook(_argv: string[], input: string): HookResult {
   const args = (ev.toolCall?.args && typeof ev.toolCall.args === "object" ? ev.toolCall.args : {}) as Record<string, unknown>;
   let rules: Rules;
   try {
-    rules = loadRules(file, process.env[MCP_ENV] || undefined);
+    const extraMcp = (process.env[BUILTIN_MCP_ENV] ?? "").split(",").filter(Boolean);
+    rules = loadRules(file, process.env[MCP_ENV] || undefined, extraMcp);
   } catch (e) {
     return decide("deny", `the session's rules could not be read: ${(e as Error).message}`);
   }

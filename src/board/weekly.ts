@@ -38,6 +38,11 @@ const PRICES: [RegExp, number[]][] = [
   [/haiku/, [0.1, 0.5, 0.01, 0.125, 0.2]],
   [/fable-5-1/, [10, 50, 0.25, 12.5, 20]],
   [/fable/, [8, 40, 0.2, 10, 16]],
+  [/gemini-4-neon/, [1, 5, 0.1, 0, 0]],
+  [/gemini-4-carbon/, [0.5, 2.5, 0.05, 0, 0]],
+  [/gemini-4-argon/, [0.25, 1.25, 0.025, 0, 0]],
+  [/gemini-3\.8-flash/, [0.1, 0.4, 0.01, 0, 0]],
+  [/gemini/, [1, 5, 0.1, 0, 0]],
 ];
 
 export function costOf(c: Call): number {

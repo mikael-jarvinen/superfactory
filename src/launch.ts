@@ -15,11 +15,12 @@ import { capitalize, die } from "./util.js";
 export type Phase = "build" | undefined;
 
 // The agent's own cwd, model, effort, permission_mode and autocompact win over its role's. A role's
-// model and effort name Claude's, so an agent whose backend takes other models never inherits them.
+// model and effort apply only when the agent uses the same backend the role is configured for.
 export function roleOf(ws: Workspace, agent: Agent): Role {
   const role = ws.config.roles[agent.role];
   if (!role) return die(`roles.${agent.role} is not configured`);
-  const inherit = backendFor(agent).roleModel;
+  const roleBackend = role.backend ?? "claude";
+  const inherit = agent.backend === roleBackend;
   return {
     ...role,
     cwd: agent.cwd ?? role.cwd,
@@ -107,13 +108,16 @@ const addDirs = (ws: Workspace, agent: Agent) =>
 // What a background start of the agent needs, for its backend to turn into arguments.
 export function launchSpec(ws: Workspace, agent: Agent, prompt: string, appendixPath: string | null, phase: Phase): LaunchSpec {
   const role = roleOf(ws, agent);
+  const mcpConfig = agent.mcpConfig ?? role.mcpConfig;
   return {
     name: agent.name, role: agent.role, prompt, appendixPath,
     settings: backendFor(agent).installSettings ? settingsFile(ws, agent) : null,
     addDirs: addDirs(ws, agent),
+    workspace: ws.dir,
+    ...(agent.host ? { host: agent.host } : {}),
     ...(agent.remoteControl ? { remoteControl: agent.name } : {}),
     // A builder's browser is for its build; a designer's is how it renders frames and today's screens.
-    ...(role.mcpConfig && (agent.role !== "builder" || phase === "build") ? { mcpConfig: role.mcpConfig } : {}),
+    ...(mcpConfig && (agent.role !== "builder" || phase === "build") ? { mcpConfig } : {}),
     model: role.model, effort: role.effort, autocompact: role.autocompact, permissionMode: role.permissionMode,
   };
 }

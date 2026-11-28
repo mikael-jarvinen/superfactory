@@ -12,6 +12,8 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, relative, sep } from "node:path";
 import { boardPid } from "./board/server.js";
+import { agyBin, agySettingsFile } from "./backends/agy-store.js";
+import { unsafeSettings } from "./backends/agy-supervisor.js";
 import { isSettingsPath, ROLES } from "./config.js";
 import { claudeBin, executable } from "./fleet.js";
 import { findPlaywright } from "./gate/demo.js";
@@ -78,37 +80,52 @@ function tools(ws: Workspace): Check[] {
   const node = process.versions.node;
   checks.push({ status: okIf(versionAtLeast(node, [22, 0])), what: `Node 22 or later (running ${node})`, fix: "install Node 22 or later, then install this package again" });
 
-  const claude = claudeBin();
-  const haveClaude = executable(claude);
-  checks.push({ status: okIf(haveClaude), what: `claude at ${claude}`, fix: "install Claude Code (curl -fsSL https://claude.ai/install.sh | bash), or set CLAUDE_BIN" });
-  if (haveClaude) {
-    let loggedIn = false;
-    try {
-      loggedIn = (JSON.parse(out(claude, ["auth", "status", "--json"]) ?? "{}") as { loggedIn?: unknown }).loggedIn === true;
-    } catch {
-      loggedIn = false;
+  const localAgents = ws.config.agents.filter((a) => !a.host);
+  const usesClaude = localAgents.some((a) => a.backend === "claude");
+  const usesAgy = localAgents.some((a) => a.backend === "antigravity");
+
+  let scoped = true;
+  if (process.platform === "linux" && (usesClaude || usesAgy)) {
+    const r = run("systemd-run", [...SCOPE, "true"]);
+    scoped = r.status === 0;
+    const said = r.stderr.trim().split("\n")[0];
+    checks.push({
+      status: okIf(scoped),
+      what: `systemd-run --user --scope under agents.slice, which every ${usesClaude && !usesAgy ? "claude call" : "session"} runs in${scoped ? "" : ` (${said || `exit ${r.status}`})`}`,
+      fix: `a user systemd with its bus: loginctl enable-linger ${process.env.USER ?? "$USER"}, and run from a login session (not sudo, su or a container) so XDG_RUNTIME_DIR points at it`,
+    });
+  }
+
+  if (usesClaude) {
+    const claude = claudeBin();
+    const haveClaude = executable(claude);
+    checks.push({ status: okIf(haveClaude), what: `claude at ${claude}`, fix: "install Claude Code (curl -fsSL https://claude.ai/install.sh | bash), or set CLAUDE_BIN" });
+    if (haveClaude) {
+      let loggedIn = false;
+      try {
+        loggedIn = (JSON.parse(out(claude, ["auth", "status", "--json"]) ?? "{}") as { loggedIn?: unknown }).loggedIn === true;
+      } catch {
+        loggedIn = false;
+      }
+      checks.push({ status: okIf(loggedIn), what: "claude logged in", fix: "claude auth login" });
+      let lists = false;
+      try {
+        lists = Array.isArray(local.sessions());
+      } catch {
+        lists = false;
+      }
+      checks.push({ status: okIf(lists), what: "claude agents --json, which lists background sessions", fix: scoped ? "claude update" : "fix the systemd-run scope above first" });
     }
-    checks.push({ status: okIf(loggedIn), what: "claude logged in", fix: "claude auth login" });
-    // On Linux every claude call runs in a scope under agents.slice, and a call that gets none
-    // fails, the listing below included: that one is then the scope's fault, not claude's.
-    let scoped = true;
-    if (process.platform === "linux") {
-      const r = run("systemd-run", [...SCOPE, "true"]);
-      scoped = r.status === 0;
-      const said = r.stderr.trim().split("\n")[0];
-      checks.push({
-        status: okIf(scoped),
-        what: `systemd-run --user --scope under agents.slice, which every claude call runs in${scoped ? "" : ` (${said || `exit ${r.status}`})`}`,
-        fix: `a user systemd with its bus: loginctl enable-linger ${process.env.USER ?? "$USER"}, and run from a login session (not sudo, su or a container) so XDG_RUNTIME_DIR points at it`,
-      });
-    }
-    let lists = false;
-    try {
-      lists = Array.isArray(local.sessions());
-    } catch {
-      lists = false;
-    }
-    checks.push({ status: okIf(lists), what: "claude agents --json, which lists background sessions", fix: scoped ? "claude update" : "fix the systemd-run scope above first" });
+  }
+
+  if (usesAgy) {
+    const agy = agyBin();
+    const ver = out(agy, ["--version"]);
+    checks.push({ status: okIf(ver !== undefined), what: `agy at ${agy}${ver ? ` (${ver.split("\n")[0]})` : ""}`, fix: "install Antigravity CLI (~/.local/bin/agy), or set SF_AGY_BIN" });
+    const sf = agySettingsFile();
+    const raw = existsSync(sf) ? readFileSync(sf, "utf8") : null;
+    const why = unsafeSettings(raw);
+    checks.push({ status: okIf(why === null), what: `${sf} holds permissions to the supervisor${why ? ` (${why})` : ""}`, fix: `remove toolPermission, agentMode and permissions.allow from ${sf}` });
   }
 
   const gh = ghBin();
@@ -192,13 +209,20 @@ export function workspaceFiles(ws: Workspace): Check[] {
     cwds.set(dir, c);
   }
   for (const [dir, { names, keys }] of cwds) {
-    const md = join(dir, "CLAUDE.md");
+    const ag = join(dir, "AGENTS.md");
+    const cl = join(dir, "CLAUDE.md");
+    const ok = nonEmpty(ag) || nonEmpty(cl);
+    const md = nonEmpty(ag) ? ag : cl;
+    const mdName = nonEmpty(ag) ? "AGENTS.md" : "CLAUDE.md";
     checks.push({
-      status: okIf(nonEmpty(md)),
+      status: okIf(ok),
       what: `${shown(ws, md)}, instructions for ${names.join(", ")} (${[...keys].join(", ")})`,
-      fix: isDir(dir) ? `write ${shown(ws, md)}` : `create ${shown(ws, dir)} and write CLAUDE.md in it, or set ${[...keys].join(" or ")}`,
+      fix: isDir(dir) ? `write ${shown(ws, md)}` : `create ${shown(ws, dir)} and write ${mdName} in it, or set ${[...keys].join(" or ")}`,
     });
   }
+  for (const a of cfg.agents)
+    if (a.mcpConfig && !a.host)
+      checks.push({ status: okIf(nonEmpty(a.mcpConfig)), what: `${shown(ws, a.mcpConfig)} (${a.name}'s mcp_config)`, fix: "write it, or remove the key" });
 
   // One line per file however many agents append it. A repo: file is looked for in each checkout
   // the agent can be dispatched into, since dispatch refuses when it is missing there; a checkout

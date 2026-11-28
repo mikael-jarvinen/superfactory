@@ -1,16 +1,26 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, watch } from "node:fs";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { AcpError, AcpPeer, PROTOCOL_VERSION } from "./acp.js";
 import { agyBin, agySettingsFile, type AgyState, enqueue, FIRST_PROMPT, inbox, inboxDir, scopeUnit, sessionCgroup, sessionDir, transcriptFile, validId, writeJson } from "./agy-store.js";
-import { agyHookMissing, HOOK_LOG_ENV, hookDecisions, loadRules, MCP_ENV, PROJECT_ENV, type Rules, ruling, RULES_ENV } from "./agy-guard.js";
+import { agyHookMissing, BUILTIN_MCP_ENV, claudeCall, HOOK_LOG_ENV, hookDecisions, INTERNAL_TOOLS, loadRules, MCP_ENV, PROJECT_ENV, type Rules, ruling, RULES_ENV } from "./agy-guard.js";
 import { permissionOutcome, readOnly } from "./read-only.js";
+import { EVENT_WORDS, idleText, wordsForTool, writeStatus } from "../hooks/status.js";
+import { idleWorkFor } from "../idle.js";
 import { cgroupProcs, killAllAsync, killTreeAsync, ownCgroup, processStart, stampString } from "../stacks/process.js";
+import { openWorkspace, type Workspace } from "../workspace.js";
+
+const CLI = fileURLToPath(new URL("../cli.js", import.meta.url));
 
 export interface SupervisorSpec {
   id: string;
   name: string;
+  role?: string;
+  workspace?: string;
+  fromHost?: string;
   cwd: string;
   prompt: string;
   addDirs: string[];
@@ -27,7 +37,8 @@ export function parseSpec(argv: string[], cwd: string): SupervisorSpec {
   const v = parseArgs({
     args: argv,
     options: {
-      id: { type: "string" }, name: { type: "string" }, prompt: { type: "string" }, "add-dir": { type: "string", multiple: true },
+      id: { type: "string" }, name: { type: "string" }, role: { type: "string" }, workspace: { type: "string" }, "from-host": { type: "string" },
+      prompt: { type: "string" }, "add-dir": { type: "string", multiple: true },
       model: { type: "string" }, effort: { type: "string" }, appendix: { type: "string" }, "mcp-config": { type: "string" }, load: { type: "string" },
       settings: { type: "string" },
     },
@@ -38,6 +49,8 @@ export function parseSpec(argv: string[], cwd: string): SupervisorSpec {
   if (v.prompt === undefined) throw new Error("--prompt is required");
   return {
     id: v.id, name: v.name, cwd, prompt: v.prompt, addDirs: v["add-dir"] ?? [],
+    ...(v.role ? { role: v.role } : {}), ...(v.workspace ? { workspace: v.workspace } : {}),
+    ...(v["from-host"] ? { fromHost: v["from-host"] } : {}),
     ...(v.model ? { model: v.model } : {}), ...(v.effort ? { effort: v.effort } : {}),
     ...(v.appendix ? { appendix: v.appendix } : {}), ...(v["mcp-config"] ? { mcpConfig: v["mcp-config"] } : {}),
     ...(v.load ? { load: v.load } : {}), ...(v.settings ? { settings: v.settings } : {}),
@@ -134,6 +147,7 @@ export const neverRan = (status: unknown, output: unknown, hookDeny: boolean): b
 // Why the session ends over a call, or null. A call with no kind is not read-only.
 export function tripped(c: CallSeen, status: unknown, kindChanged: boolean, output?: unknown, hookDeny = false): string | null {
   if (readOnly(c.kind)) return null;
+  if (c.kind === "other" && c.input?.name && INTERNAL_TOOLS.has(c.input.name)) return null;
   if (c.allowed && kindChanged) return `changed its kind to ${String(c.kind)} after it was allowed as read-only`;
   if (status !== "completed" && status !== "failed") return null;
   if (!c.asked && neverRan(status, output, hookDeny)) return null;
@@ -180,11 +194,30 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
   save();
   if (!cgroup) log(`not in the scope ${scopeUnit(spec.id)}.scope (cgroup ${cg ?? "none"}): an end kills the supervisor's process group, and a tool that leaves it is out of reach`);
 
+  let ws: Workspace | null = null;
+  if (spec.workspace) {
+    try {
+      ws = openWorkspace(spec.workspace);
+    } catch {
+      ws = null;
+    }
+  }
+  const setStatus = (event: string, words?: string) => {
+    if (!ws) return;
+    const w = words ?? EVENT_WORDS[event];
+    if (!w) return;
+    try {
+      writeStatus(ws, spec.name, { words: w, event, transcript: st.transcript, session: st.sessionId });
+    } catch {}
+  };
+  let inboxChild: ChildProcess | null = null;
+
   let child: ChildProcess | null = null;
   // Resolved once agy has exited and Node has reaped it, or at once when it never started.
   let agyExited: Promise<void> = Promise.resolve();
   // everything in the session but the supervisor; the pids left after the KILL
   const killSession = async (graceMs: number): Promise<number[]> => {
+    try { inboxChild?.kill("SIGTERM"); } catch {}
     const left = cgroup ? await killAllAsync(() => cgroupProcs(cgroup), graceMs) : await killTreeAsync(process.pid, graceMs);
     await Promise.race([agyExited, new Promise((r) => setTimeout(r, 1000))]);
     return left;
@@ -197,6 +230,7 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     if (ended) return;
     ended = true;
     save({ status: "off", ...patch, ...undelivered() });
+    setStatus("SessionEnd");
     log(`ended: ${patch.state}${patch.error ? `: ${patch.error}` : ""}`);
     void killSession(5000).then(
       (left) => {
@@ -252,10 +286,15 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     fail(unsafe);
     return end;
   }
+  const builtinMcp = spec.workspace ? ["factory"] : [];
   let rules: Rules | null = null;
+  let settingsEnv: Record<string, string> = {};
   if (spec.settings) {
     try {
-      rules = loadRules(spec.settings, spec.mcpConfig);
+      rules = loadRules(spec.settings, spec.mcpConfig, builtinMcp);
+      const raw = JSON.parse(readFileSync(spec.settings, "utf8")) as { env?: Record<string, unknown> };
+      if (raw.env && typeof raw.env === "object")
+        for (const [k, v] of Object.entries(raw.env)) if (typeof v === "string") settingsEnv[k] = v;
     } catch (e) {
       fail(`the session's settings ${spec.settings} cannot be read: ${(e as Error).message}`);
       return end;
@@ -270,7 +309,10 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
 
   const args = ["acp", "--log-file", join(dir, "agy.log"), ...spec.addDirs.flatMap((d) => ["--add-dir", d])];
   log(`starting ${agyBin()} ${args.join(" ")} in ${spec.cwd}`);
-  const env = rules ? { ...process.env, [RULES_ENV]: rules.file, [PROJECT_ENV]: spec.cwd, [HOOK_LOG_ENV]: hookLog, [MCP_ENV]: spec.mcpConfig ?? "" } : process.env;
+  const baseEnv = { ...process.env, ...settingsEnv, ...(spec.workspace ? { FACTORY_WORKSPACE: spec.workspace } : {}) };
+  const env = rules
+    ? { ...baseEnv, [RULES_ENV]: rules.file, [PROJECT_ENV]: spec.cwd, [HOOK_LOG_ENV]: hookLog, [MCP_ENV]: spec.mcpConfig ?? "", [BUILTIN_MCP_ENV]: builtinMcp.join(",") }
+    : baseEnv;
   child = spawn(agyBin(), args, { cwd: spec.cwd, stdio: ["pipe", "pipe", "pipe"], env });
   child.on("error", (e) => fail(`agy could not start: ${e.message}`));
   child.stderr?.on("data", (d) => process.stdout.write(`agy: ${d}`));
@@ -353,16 +395,31 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
       case "tool_call": {
         flushSaid();
         const id = String(u.toolCallId ?? "");
+        const toolName = String(u.name ?? u.title ?? "");
+        const rawArgs = (u.rawInput && typeof u.rawInput === "object" ? u.rawInput : {}) as Record<string, unknown>;
         line({ type: "assistant", message: { id: `${st.sessionId}:${++msgN}`, role: "assistant", model: st.model, content: [{ type: "tool_use", id, name: u.title ?? u.kind ?? "tool", kind: u.kind ?? null, input: u.rawInput ?? null }] } });
+        const prev = calls.get(id);
+        if (toolName) calls.set(id, { kind: prev?.kind, asked: prev?.asked ?? false, allowed: prev?.allowed ?? false, input: { name: toolName, args: rawArgs } });
         seen(id, u.kind, u.status, u.rawOutput);
-        if (u.rawInput && typeof u.rawInput === "object") calls.get(id)!.input = { name: String(u.name ?? u.title ?? ""), args: u.rawInput };
+        if (ws && toolName) {
+          const mapped = claudeCall(toolName, rawArgs, rules?.mcp ?? []);
+          if (mapped && !("refused" in mapped)) setStatus("PreToolUse", wordsForTool(ws, null, mapped.tool_name, mapped.tool_input));
+          else setStatus("PreToolUse", wordsForTool(ws, null, toolName, rawArgs));
+        }
         break;
       }
       case "tool_call_update": {
         const id = String(u.toolCallId ?? "");
+        if (u.name && !calls.get(id)?.input) {
+          const prev = calls.get(id);
+          const rawArgs = (u.rawInput && typeof u.rawInput === "object" ? u.rawInput : {}) as Record<string, unknown>;
+          calls.set(id, { kind: prev?.kind, asked: prev?.asked ?? false, allowed: prev?.allowed ?? false, input: { name: String(u.name), args: rawArgs } });
+        }
         seen(id, u.kind, u.status, u.rawOutput);
-        if (u.status === "completed" || u.status === "failed")
+        if (u.status === "completed" || u.status === "failed") {
+          setStatus("PostToolUse");
           line({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, is_error: u.status === "failed", content: u.rawOutput ?? u.content ?? null }] } });
+        }
         break;
       }
       case "current_mode_update":
@@ -383,12 +440,16 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
   });
 
   let busy = false;
+  let idleNudged = false;
   // The next message and its inbox file, which is removed only once its user line is written, so
   // a crash before then leaves it in the inbox.
-  const takeInbox = (): { text: string; file?: string } | null => {
-    if (queue.length) return { text: queue.shift()!.text };
+  const takeInbox = (): { text: string; from?: string | null; file?: string } | null => {
+    if (queue.length) {
+      const m = queue.shift()!;
+      return { text: m.text, from: m.from };
+    }
     const m = inbox(spec.id)[0];
-    return m ? { text: m.text, file: join(inboxDir(spec.id), m.file) } : null;
+    return m ? { text: m.text, from: m.from, file: join(inboxDir(spec.id), m.file) } : null;
   };
   const pump = async (): Promise<void> => {
     if (busy || ended || stopping) return;
@@ -408,22 +469,33 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
       return;
     }
     const { text } = next;
+    if (next.from !== "idle-work") idleNudged = false;
     save({ state: "working", status: "busy" });
+    setStatus("UserPromptSubmit");
     line({ type: "user", message: { role: "user", content: [{ type: "text", text }] } });
     if (next.file) rmSync(next.file, { force: true });
     try {
       const r = await peer.request<{ stopReason?: string; usage?: unknown }>("session/prompt", { sessionId: st.sessionId, prompt: [{ type: "text", text }] });
       flushSaid();
-      line({ type: "turn-end", stopReason: r?.stopReason ?? null, ...(r?.usage ? { usage: r.usage } : {}) });
+      line({ type: "turn-end", stopReason: r?.stopReason ?? null, model: st.model, ...(r?.usage ? { usage: r.usage } : {}) });
     } catch (e) {
       flushSaid();
       if (ended) return;
       log(`prompt failed: ${(e as Error).message}`);
-      line({ type: "turn-end", stopReason: "error", error: (e as Error).message });
+      line({ type: "turn-end", stopReason: "error", model: st.model, error: (e as Error).message });
     }
     busy = false;
     if (ended) return;
     save({ state: "done", status: "idle" });
+    setStatus("Stop");
+    if (spec.role === "lead" && ws && !idleNudged && !queue.length && !inbox(spec.id).length) {
+      let work: string[] = [];
+      try { work = idleWorkFor(ws); } catch {}
+      if (work.length) {
+        idleNudged = true;
+        queue.push({ text: idleText(work), from: "idle-work" });
+      }
+    }
     void pump();
   };
 
@@ -437,6 +509,14 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     const caps = init.agentCapabilities ?? {};
     let mcp: unknown[] = [];
     if (spec.mcpConfig) mcp = mcpServers(readFileSync(spec.mcpConfig, "utf8"));
+    if (spec.workspace) {
+      mcp.push({
+        name: "factory",
+        command: process.execPath,
+        args: [CLI, "--workspace", spec.workspace, "mcp", "--agent", spec.name, ...(spec.fromHost ? ["--from-host", spec.fromHost] : [])],
+        env: [],
+      });
+    }
     const brief = spec.appendix ? readFileSync(spec.appendix, "utf8") : null;
     // A brief goes in as an addition to the system prompt where agy offers one, else ahead of the first prompt.
     const viaSystem = !!brief && caps._meta?.antigravity?.systemPrompt?.append === true;
@@ -486,7 +566,27 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     mkdirSync(dirname(transcript), { recursive: true });
     appendFileSync(transcript, JSON.stringify({ type: "agent-name", agentName: spec.name, sessionId: st.sessionId }) + "\n");
     save({ transcript, model: st.model });
+    setStatus("SessionStart");
     log(`session ${st.sessionId}${spec.load ? " (loaded)" : ""}, transcript ${transcript}`);
+    if (spec.role === "lead" && spec.workspace) {
+      // Hold the board's message inbox for the lead and enqueue every human message and watcher note.
+      inboxChild = spawn(process.execPath, [CLI, "--workspace", spec.workspace, "board", "--inbox", "--jsonl"], {
+        cwd: spec.cwd,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      inboxChild.stderr?.on("data", (d) => log(`inbox: ${String(d).trimEnd()}`));
+      createInterface({ input: inboxChild.stdout! }).on("line", (raw) => {
+        if (!raw.trim()) return;
+        try {
+          const m = JSON.parse(raw) as { text?: string; error?: string };
+          if (m.error) log(`inbox: ${m.error}`);
+          else if (typeof m.text === "string" && m.text) {
+            enqueue(spec.id, m.text, "inbox");
+            void pump();
+          }
+        } catch {}
+      });
+    }
     queue.push({ text: brief && !viaSystem ? `${brief.trimEnd()}\n\n---\n\n${spec.prompt}` : spec.prompt, from: FIRST_PROMPT });
   } catch (e) {
     const m = e instanceof AcpError && e.code === -32000 ? `${e.message}: agy is not logged in (agy acp --login)` : (e as Error).message;

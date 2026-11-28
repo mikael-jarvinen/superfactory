@@ -56,6 +56,7 @@ export interface Stack {
 
 export interface Role {
   name: RoleName;
+  backend?: BackendName;
   cwd?: string;
   model?: string;
   effort?: string;
@@ -82,6 +83,7 @@ export interface Agent {
   effort?: string;
   permissionMode?: string;
   autocompact?: string;
+  mcpConfig?: string;
   // A [hosts] key: the agent's sessions run on that machine, through its factory daemon.
   host?: string;
   // The board's team title for this agent, in place of its role's or stack's. Agents with the same
@@ -138,6 +140,14 @@ export interface Wiki {
   dir: string;
 }
 
+// The primary machine's daemon, for worker hosts relaying cross-machine Antigravity messages back
+// to the primary. Uses the same token and config hash as [hosts.*].
+export interface PrimaryHost {
+  url: string;
+  tokenFile: string;
+  hashFiles: string[];
+}
+
 export interface Config {
   file: string;
   dir: string;
@@ -147,12 +157,13 @@ export interface Config {
   repos: Record<string, Repo>;
   stacks: Record<string, Stack>;
   hosts: Record<string, Host>;
+  primary?: PrimaryHost;
   roles: Partial<Record<RoleName, Role>>;
   agents: Agent[];
   tracker: Tracker;
   // null when the workspace has neither [wiki] nor a local tracker.
   wiki: Wiki | null;
-  board: { host: string; port: number };
+  board: { host: string; port: number; publicUrl?: string };
   // The repos the board's GitHub page counts PR and review traffic for: repo keys, all of [repos]
   // when unset. Its groups are the stacks.
   analytics: { repos: string[] };
@@ -425,9 +436,13 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
     if (rawCwd) rolesCwd[role] = rawCwd;
     const cwd = path(r, "cwd", rawCwd);
     if (role === "builder" && cwd) r.bad("cwd", "a builder starts in its worktree, so it takes no cwd");
+    const roleBackendV = r.str("backend");
+    if (roleBackendV !== undefined && !(BACKENDS as readonly string[]).includes(roleBackendV))
+      r.bad("backend", `must be one of ${BACKENDS.join(", ")}, got ${show(roleBackendV)}`);
     const settings = r.str("settings", true) ?? "";
     roles[role] = {
       name: role,
+      backend: roleBackendV as BackendName | undefined,
       cwd,
       model: r.str("model"),
       effort: r.str("effort"),
@@ -480,6 +495,22 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
     if (repo.host && !hosts[repo.host])
       problems.push(`repos.${repo.key}.host: no host ${show(repo.host)}; hosts: ${Object.keys(hosts).join(", ") || "none"}`);
 
+  let primary: PrimaryHost | undefined;
+  const primaryT = top.table("primary");
+  if (primaryT !== undefined) {
+    const pr = reader(problems, "primary", primaryT);
+    const url = pr.str("url", true);
+    if (url && !/^https?:\/\/[^/]+\/?$/.test(url)) pr.bad("url", `must be http(s)://host:port, got ${show(url)}`);
+    if (Array.isArray(primaryT.hash_files) && primaryT.hash_files.length !== 2)
+      pr.bad("hash_files", `must name two files, the daemon's config then the workspace config, got ${primaryT.hash_files.length}`);
+    primary = {
+      url: (url ?? "").replace(/\/$/, ""),
+      tokenFile: path(pr, "token_file", pr.str("token_file") ?? "~/.config/factory/token") ?? "",
+      hashFiles: (pr.strs("hash_files", true) ?? []).map((f) => path(pr, "hash_files", f) ?? ""),
+    };
+    pr.done();
+  }
+
   const agents: Agent[] = [];
   const agentsV = top.raw("agents");
   const names = new Set<string>();
@@ -502,7 +533,7 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
     const role = roleV as RoleName;
     const backendV = r.str("backend");
     if (backendV !== undefined && !(BACKENDS as readonly string[]).includes(backendV)) r.bad("backend", `must be one of ${BACKENDS.join(", ")}, got ${show(backendV)}`);
-    const backend = (backendV ?? "claude") as BackendName;
+    const backend = (backendV ?? (known ? roles[role]?.backend : undefined) ?? "claude") as BackendName;
     const stack = r.str("stack");
     const agentRepos = repoKeys(r, "repos", r.strs("repos"));
     if (stack && !stacks[stack]) r.bad("stack", `no stack ${show(stack)}; stacks: ${Object.keys(stacks).join(", ") || "none"}`);
@@ -565,6 +596,7 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
       effort: r.str("effort"),
       permissionMode: r.str("permission_mode"),
       autocompact: r.str("autocompact"),
+      mcpConfig: path(r, "mcp_config", r.str("mcp_config")),
       host,
       group: group?.trim() || undefined,
     });
@@ -689,7 +721,9 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
   }
 
   const b = reader(problems, "board", top.table("board") ?? {});
-  const board = { host: b.str("host") ?? "localhost", port: b.int("port", false, 1, 65535) ?? 8787 };
+  const publicUrl = b.str("public_url");
+  if (publicUrl && !/^https?:\/\/[^/\s]+(\/.*)?$/.test(publicUrl)) b.bad("public_url", `must be an http(s) URL, got ${show(publicUrl)}`);
+  const board = { host: b.str("host") ?? "localhost", port: b.int("port", false, 1, 65535) ?? 8787, ...(publicUrl ? { publicUrl: publicUrl.replace(/\/+$/, "") } : {}) };
   b.done();
 
   const pe = reader(problems, "peers", top.table("peers") ?? {});
@@ -730,6 +764,6 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
   return {
     file: resolve(file), dir,
     human: { name: humanName, legacyMessageKind },
-    github, paths, repos, stacks, hosts, roles, agents, tracker, wiki, board, peers, gate, watchers, worktree, analytics,
+    github, paths, repos, stacks, hosts, ...(primary ? { primary } : {}), roles, agents, tracker, wiki, board, peers, gate, watchers, worktree, analytics,
   };
 }

@@ -244,7 +244,7 @@ function writeLine(line: string): void {
 // pass that printed anything: a background command in the lead's session then wakes it only when
 // there is something to read, and holds the inbox until then. With once, an inbox another holder
 // has is an error (exit 3), so the lead is told not to start another, never invited to rerun.
-export function followInbox(ws: Workspace, out: (line: string) => void = writeLine, once = false): void {
+export function followInbox(ws: Workspace, out: (line: string) => void = writeLine, once = false, jsonl = false): void {
   let fd = tryLock(inboxLock(ws));
   for (const until = Date.now() + 3000; fd === null && Date.now() < until;) {
     sleep(100);
@@ -253,20 +253,21 @@ export function followInbox(ws: Workspace, out: (line: string) => void = writeLi
   if (fd === null) {
     const said = "the message page inbox is already held by another `board --inbox`; this one stops";
     if (once) throw new FactoryError(`${said}. Do not start another while that one runs.`, 3);
-    out(said);
+    out(jsonl ? JSON.stringify({ error: said }) : said);
     return;
   }
+  const emit = (text: string) => out(jsonl ? JSON.stringify({ text }) : text);
   let cursor = readCursor(ws);
   let notes = readCursorAt(notesCursorFile(ws));
   for (;;) {
     let printed = false;
     for (const u of unsent(ws, cursor)) {
-      if (u.row) { out(pageText(ws, u.row)); printed = true; }
+      if (u.row) { emit(pageText(ws, u.row)); printed = true; }
       writeCursor(ws, u.cursor);
       cursor = u.cursor;
     }
     for (const u of unsentNotes(ws, notes)) {
-      if (u.text) { out(u.text); printed = true; }
+      if (u.text) { emit(u.text); printed = true; }
       writeCursorAt(notesCursorFile(ws), u.cursor);
       notes = u.cursor;
     }
@@ -365,12 +366,16 @@ export class Receipts {
     }
     let found: string[];
     if (kind === "user" && typeof d.message?.content === "string") found = ids(d.message.content);
-    // a message read by a tool, as `board --inbox --once` hands it over: in the tool_result's
-    // content, a string or text blocks, and only as PRINTED
+    // a message read by a tool (`board --inbox --once`), or delivered as a text prompt block
+    // (Antigravity supervisor): only as PRINTED
     else if (kind === "user" && Array.isArray(d.message?.content)) {
       const out = d.message.content
-        .filter((c: any) => c?.type === "tool_result")
-        .map((c: any) => (typeof c.content === "string" ? c.content : Array.isArray(c.content) ? c.content.map((b: any) => b?.text ?? "").join("\n") : ""))
+        .map((c: any) => {
+          if (c?.type === "tool_result") return typeof c.content === "string" ? c.content : Array.isArray(c.content) ? c.content.map((b: any) => b?.text ?? "").join("\n") : "";
+          if (c?.type === "text" && typeof c.text === "string") return c.text;
+          return "";
+        })
+        .filter(Boolean)
         .join("\n");
       found = ids(out, PRINTED);
     } else if (kind === "attachment" && d.attachment?.type === "queued_command") found = ids(d.attachment.prompt);

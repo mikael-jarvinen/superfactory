@@ -44,17 +44,23 @@ export type Runner = (script: string) => Promise<string>;
 export const PROBE = String.raw`
 import base64, json, os, re, sys
 
-def projects():
-    return os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
+def project_roots():
+    roots = [os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")]
+    if os.environ.get("SF_AGY_HOME") or not os.environ.get("CLAUDE_CONFIG_DIR"):
+        agy = os.environ.get("SF_AGY_HOME") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "superfactory", "antigravity")
+        roots.append(os.path.join(agy, "projects"))
+    return roots
 
-def project(cwd):
-    return os.path.join(projects(), re.sub(r"[^A-Za-z0-9]", "-", cwd))
+def projects_for(cwd):
+    key = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    return [os.path.join(r, key) for r in project_roots()]
 
 MARK = "--sf-transcripts--"
 KEEP = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+AGY_KEEP = ("inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens") + KEEP
 
 def slim(line):
-    if b'"agent-name"' not in line and not (b'"usage"' in line and b'"assistant"' in line):
+    if b'"agent-name"' not in line and not (b'"usage"' in line and (b'"assistant"' in line or b'"turn-end"' in line)):
         return None
     try:
         d = json.loads(line)
@@ -65,6 +71,12 @@ def slim(line):
     if d.get("type") == "agent-name":
         name = d.get("agentName")
         return json.dumps({"type": "agent-name", "agentName": name}) if isinstance(name, str) else None
+    if d.get("type") == "turn-end" and isinstance(d.get("usage"), dict):
+        u = d["usage"]
+        usage = {k: u[k] for k in AGY_KEEP if isinstance(u.get(k), (int, float)) and not isinstance(u.get(k), bool)}
+        if not usage:
+            return None
+        return json.dumps({"type": "turn-end", "timestamp": d.get("timestamp"), "model": d.get("model"), "usage": usage}, separators=(",", ":"))
     m = d.get("message") if isinstance(d.get("message"), dict) else {}
     u = m.get("usage")
     if d.get("type") != "assistant" or not isinstance(u, dict):
@@ -138,13 +150,15 @@ def collect(dirs, since, offsets, data):
 def main(q):
     listing, data = {}, {}
     for cwd in q["cwds"]:
-        dirs = dict.fromkeys([project(cwd), project(os.path.realpath(cwd))])
+        dirs = dict.fromkeys(projects_for(cwd) + projects_for(os.path.realpath(cwd)))
         listing[cwd] = collect(dirs, q["since"], q["offsets"], data)
     if q.get("all") is not None:
-        try:
-            dirs = [os.path.join(projects(), n) for n in sorted(os.listdir(projects()))]
-        except OSError:
-            dirs = []
+        dirs = []
+        for root in project_roots():
+            try:
+                dirs.extend(os.path.join(root, n) for n in sorted(os.listdir(root)))
+            except OSError:
+                pass
         listing["*"] = collect(dirs, q["all"], q["offsets"], data)
     sys.stdout.write("\n" + MARK + "\n" + json.dumps({"listing": listing, "data": data}, separators=(",", ":")))
 `;
