@@ -145,12 +145,16 @@ export const neverRan = (status: unknown, output: unknown, hookDeny: boolean): b
   status === "failed" && hookDeny && typeof output === "string" && output.startsWith(HOOK_DENIED);
 
 // Why the session ends over a call, or null. A call with no kind is not read-only.
-export function tripped(c: CallSeen, status: unknown, kindChanged: boolean, output?: unknown, hookDeny = false): string | null {
+export function tripped(c: CallSeen, status: unknown, kindChanged: boolean, output?: unknown, hookDeny = false, hookPass = false): string | null {
   if (readOnly(c.kind)) return null;
   if (c.kind === "other" && c.input?.name && INTERNAL_TOOLS.has(c.input.name)) return null;
   if (c.allowed && kindChanged) return `changed its kind to ${String(c.kind)} after it was allowed as read-only`;
   if (status !== "completed" && status !== "failed") return null;
   if (!c.asked && neverRan(status, output, hookDeny)) return null;
+  // agy 1.5.19 executes write_file/edit_file (kind "edit") without sending session/request_permission,
+  // relying on PreToolUse (factory hook agy). Allow an unasked edit only when the hook explicitly
+  // logged "pass" AND the supervisor's own ruling() independently confirms the session's rules allow it.
+  if (!c.asked && c.kind === "edit" && hookPass) return null;
   if (!c.asked) return `${status === "completed" ? "ran" : "ran and failed"} without asking`;
   if (!c.allowed && status === "completed") return "ran after it was denied";
   return null;
@@ -365,8 +369,13 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     const prev = calls.get(id);
     const c: CallSeen = { kind: stricterKind(prev, kind), asked: prev?.asked ?? false, allowed: prev?.allowed ?? false, ...(prev?.input ? { input: prev.input } : {}) };
     calls.set(id, c);
-    const hookDeny = status === "failed" && decisions().get(id)?.decision === "deny";
-    const why = tripped(c, status, prev !== undefined && c.kind !== prev.kind, output, hookDeny);
+    const hookDecision = decisions().get(id)?.decision;
+    const hookDeny = status === "failed" && hookDecision === "deny";
+    const hookPass = Boolean(
+      rules && c.kind === "edit" && !c.asked && (status === "completed" || status === "failed") &&
+      hookDecision === "pass" && c.input && ruling(rules, c.kind, c.input, spec.cwd) === null,
+    );
+    const why = tripped(c, status, prev !== undefined && c.kind !== prev.kind, output, hookDeny, hookPass);
     if (why) fail(`agy's tool call ${id} (${String(c.kind ?? "no kind")}) is not read-only and ${why}; the session cannot be kept read-only`);
   };
 
