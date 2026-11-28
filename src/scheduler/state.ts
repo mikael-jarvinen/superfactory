@@ -2,7 +2,7 @@
 // A leaf: the board reads it, and must not pull in the scheduler's jobs to do so.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { startStamp } from "../stacks/process.js";
+import { type StartStamp, stampMatches } from "../stacks/process.js";
 import type { Workspace } from "../workspace.js";
 
 export const stateFile = (ws: Workspace) => join(ws.runDir, "scheduler.json");
@@ -15,7 +15,7 @@ export interface JobRun {
   lastExit?: number | string | null;
   // set while a run is going
   pid?: number | null;
-  stamp?: string | null;
+  stamp?: StartStamp | string | null;
   // process groups of ended runs whose leftovers are still being killed
   clearing?: number[];
   // groups in clearing the lead has been told about, a process in them unsure for UNSURE_CHECKS checks
@@ -24,7 +24,7 @@ export interface JobRun {
 
 export interface SchedulerState {
   pid: number;
-  stamp?: string | null;
+  stamp?: StartStamp | string | null;
   at: string;
   checkSeconds: number;
   jobs: Record<string, JobRun>;
@@ -43,7 +43,7 @@ export function isScheduler(ws: Workspace, pid: number): boolean {
   const s = readState(ws);
   if (s?.pid !== pid || !s.stamp) return false;
   try {
-    return startStamp(pid) === s.stamp;
+    return stampMatches(s.stamp, pid);
   } catch {
     return false;
   }

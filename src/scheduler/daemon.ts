@@ -1,7 +1,7 @@
 // The scheduler off macOS: when each job is next due, whether it is running, and the doctor's and
 // `schedule`'s view of it.
 import type { Check } from "../check.js";
-import { alive, startStamp } from "../stacks/process.js";
+import { alive, stampMatches } from "../stacks/process.js";
 import type { Workspace } from "../workspace.js";
 import { type Calendar, jobs } from "./launchd.js";
 import { type JobRun, type SchedulerState, readState, stateFile } from "./state.js";
@@ -27,7 +27,7 @@ export function nextDue(cal: Calendar[], after: Date): Date {
 export function runAlive(r: JobRun, onError: (e: unknown) => void = () => {}): boolean {
   if (!r.pid) return false;
   try {
-    return r.stamp ? startStamp(r.pid) === r.stamp : alive(r.pid);
+    return r.stamp ? stampMatches(r.stamp, r.pid) : alive(r.pid);
   } catch (e) {
     onError(e);
     return true;

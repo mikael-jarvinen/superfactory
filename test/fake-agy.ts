@@ -1,7 +1,4 @@
-// A stand-in for `agy acp`: an ACP v1 agent over stdio that acts on what each prompt says.
-// Its tool calls go as agy 1.5's do: reported in_progress, then pending while it asks, then
-// in_progress again and completed or failed; a read runs without asking, as agy's do. Its
-// requests to the client carry string ids, as agy's do.
+// A stand-in for `agy acp` whose tool calls go as agy 1.5's do, acting on what each prompt says:
 //   "read <x>"   a read tool call, put to the client for permission; runs if allowed
 //   "quiet <x>"  a read tool call that runs without asking
 //   "edit <x>"   an edit tool call, put to the client; runs if allowed, else fails

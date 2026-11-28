@@ -1,11 +1,10 @@
-// Google Antigravity: each session is an `agy acp` process owned by a detached supervisor
-// (agy-supervisor.ts); a row is live while its supervisor is.
+// Google Antigravity: each session is an `agy acp` owned by a detached supervisor (agy-supervisor.ts).
 import { appendFileSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Session } from "../fleet.js";
 import { claudeEnv, detachedScoped } from "../scope.js";
-import { cgroupProcs, currentBoot, isStartStamp, killAll, killTree, living, logTail, processStart, sameStart, spawnDetached } from "../stacks/process.js";
+import { cgroupProcs, currentBoot, isStartStamp, killAll, killTree, living, logTail, processStart, sameStart, spawnDetached, stampMatches } from "../stacks/process.js";
 import { die, sleep } from "../util.js";
 import type { AgentBackend, LaunchSpec } from "./backend.js";
 import { allStates, type AgyState, enqueue, inbox, newId, projectDir, readState, scopeUnit, sessionCgroup, sessionDir, transcriptsDir, validId, writeJson } from "./agy-store.js";
@@ -32,13 +31,12 @@ function launchArgs(spec: LaunchSpec): string[] {
   return args;
 }
 
-// Whether the process a pid and stamp were recorded for is up: not a zombie (the `factory` command
-// is a supervisor's parent until it exits), and with the same start stamp, as pids are reused.
+// Not a zombie, and the same start as recorded; a pid just spawned has no stamp yet.
 function up(pid: unknown, stamp: unknown): pid is number {
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || !living(pid)) return false;
-  if (!isStartStamp(stamp)) return true;
+  if (stamp === null || stamp === undefined) return true;
   try {
-    return sameStart(stamp, processStart(pid));
+    return stampMatches(stamp, pid);
   } catch {
     return true;
   }
@@ -100,9 +98,8 @@ export function startSupervisor(cwd: string, args: string[], env: NodeJS.Process
   die(`the Antigravity session did not start within ${Math.round(waitMs / 1000)} s (log: ${log})${tail()}`);
 }
 
-// Why the supervisor's pid no longer names its process group, or null when it still does. A pid is
-// not given out again while a group of that number has a member left, so with no process at that
-// pid the group is still the session's, but only within the boot the supervisor started in.
+// Why the supervisor's pid no longer names its process group, or null; a group's number is not
+// reused while it has a member, within one boot.
 function notOurGroup(st: AgyState): string | null {
   if (!isStartStamp(st.stamp)) return "has no start recorded";
   const boot = currentBoot();
@@ -116,9 +113,7 @@ function notOurGroup(st: AgyState): string | null {
   }
 }
 
-// SIGTERM to the supervisor, which ends the session; then whatever is left in its scope (or without
-// one, its process group while notOurGroup allows) is killed anyway, as a tool agy left or an agy
-// whose supervisor crashed would otherwise run on with nothing recording it.
+// SIGTERM to the supervisor; then whatever is left in its scope, or its group, is killed anyway.
 export function stopSession(id: string, remove: boolean): void {
   if (!validId(id)) die(`not an Antigravity session id: ${id}`);
   const st = readState(id);

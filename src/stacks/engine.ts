@@ -12,7 +12,7 @@ import type { Workspace } from "../workspace.js";
 import { die, now, pyDumps, realpathLoose, run, sleep } from "../util.js";
 import { git, HTTPS, registeredWorktrees, worktreePath } from "../worktree.js";
 import { callScript, failed, type Placement } from "./contract.js";
-import { alive, pidFromFile, writePidFile } from "./process.js";
+import { pidFromFile, writePidFile } from "./process.js";
 
 // The program owns the slots. A slot is a number from 0 to stacks.<key>.slots; the registry in
 // state/stacks/<stack>.json says which worktree holds each repo's place in it. Everything a slot
@@ -77,13 +77,8 @@ function withLock<T>(ws: Workspace, stack: string, out: Out, fn: () => T): T {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
-    let holder = 0;
-    try {
-      holder = Number.parseInt(readFileSync(p, "utf8"), 10);
-    } catch {
-      continue;
-    }
-    if (!Number.isInteger(holder) || !alive(holder)) {
+    const holder = pidFromFile(p);
+    if (holder === null) {
       try {
         unlinkSync(p);
       } catch {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -34,6 +34,11 @@ test("agy's calls take the shape of the Claude tool that does the same", () => {
   // an MCP tool as Claude names it, without agy's toolSummary; the longest server name that fits
   assert.deepEqual(claudeCall("mcp_echo_add_issue_comment", { body: "hi", issue: 1, toolSummary: "x" }, ["echo"]), { tool_name: "mcp__echo__add_issue_comment", tool_input: { body: "hi", issue: 1 } });
   assert.equal((claudeCall("mcp_gh_x_pr_read", {}, ["gh", "gh-x"]) as { tool_name: string }).tool_name, "mcp__gh-x__pr_read");
+  // Claude makes `_` of anything in a server's name outside [A-Za-z0-9_-]
+  assert.equal((claudeCall("mcp_my_server_navigate", {}, ["my.server"]) as { tool_name: string }).tool_name, "mcp__my_server__navigate");
+  for (const deny of ["mcp__my_server__*", "mcp__my_server", "mcp__my_server__navigate"])
+    assert.match(ruling({ file: "/x/settings.json", deny: [deny], hooks: [], mcp: ["my.server"] }, "other", { name: "mcp_my_server_navigate", args: {} }, "/")!, new RegExp(`denies it: ${deny.replace("*", "\\*")}$`), deny);
+  assert.equal(ruling({ file: "/x/settings.json", deny: ["mcp__my_server__other", "mcp__my"], hooks: [], mcp: ["my.server"] }, "other", { name: "mcp_my_server_navigate", args: {} }, "/"), null);
   assert.deepEqual(claudeCall("read_resource", { ServerName: "echo", Uri: "u" }, ["echo"]), { tool_name: "ReadMcpResourceTool", tool_input: { server: "echo", uri: "u" } });
   // refused: a server the session is not given, a fetch with no URL, any move or rename
   assert.match((claudeCall("mcp_slack_post", {}, ["echo"]) as { refused: string }).refused, /not a tool of an MCP server this role is given \(echo\)/);
@@ -105,6 +110,11 @@ test("a reviewer's deny rules hold agy's commands and writes", () => {
   // each command of a line, and a command alone that a `x *` rule names
   assert.match(ruling(rules, "execute", run("echo hi; rm -rf build"), ws)!, /Bash\(rm \*\)/);
   assert.match(ruling(rules, "execute", run("ls | (npm)"), ws)!, /Bash\(npm \*\)/);
+  // what a $((...)), a backtick or a heredoc's body substitutes runs too
+  assert.match(ruling(rules, "execute", run('echo "$((1 + $(rm -rf b)))"'), ws)!, /Bash\(rm \*\)/);
+  assert.match(ruling(rules, "execute", run("echo `rm -rf b`"), ws)!, /Bash\(rm \*\)/);
+  assert.match(ruling(rules, "execute", run("cat <<E\n$(( $(rm -rf b) ))\nE"), ws)!, /Bash\(rm \*\)/);
+  assert.equal(ruling(rules, "execute", run('echo "$((1 + 2))"'), ws), null);
   // inside quotes is not a command
   assert.equal(ruling(rules, "execute", run("echo 'a; rm -rf b'"), ws), null);
   assert.equal(ruling(rules, "execute", run("git log --oneline"), ws), null);
@@ -198,8 +208,15 @@ test("agy's hook judges a recorded real event, and logs its decision by the call
     const marked = JSON.parse(input);
     marked.toolCall.args.body = `${MARKER} hi`;
     agyHook([], JSON.stringify(marked));
-    const d = hookDecisions(log);
-    assert.equal(d.get(ev.toolCall.id)?.decision, "pass", "the later decision for an id is the one kept");
+    const read = hookDecisions(log);
+    assert.equal(read().get(ev.toolCall.id)?.decision, "pass", "the later decision for an id is the one kept");
+    // read on from where it stopped; a line not yet ended waits for its end
+    appendFileSync(log, `{"id":"later","name":"x","decision":"deny"}\n{"id":"half","na`);
+    assert.equal(read().get("later")?.decision, "deny");
+    assert.equal(read().has("half"), false);
+    appendFileSync(log, `me":"x","decision":"deny"}\n`);
+    assert.equal(read().get("half")?.decision, "deny");
+    writeFileSync(log, readFileSync(log, "utf8").trim().split("\n").slice(0, 2).join("\n") + "\n");
     assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 2);
     process.env[MCP_ENV] = "";
     assert.match(JSON.parse(agyHook([], input).stdout!).reason, /mcp_echo_add_issue_comment is not a tool of an MCP server this role is given: it is given none/);

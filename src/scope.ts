@@ -1,8 +1,5 @@
 // On Linux, every claude call the fleet makes (but doctor's `claude auth status`) runs in a scope
-// of its own under agents.slice. Any call may start the supervisor, which stays in its parent's
-// cgroup: unscoped, it and every session and build under it would share the caller's unit (the
-// scheduler's), which systemd-oomd kills whole. avoid is honoured only for the memory pressure
-// rule on user@.service, not for swap or /user.slice. There is no fallback to a bare exec.
+// of its own under agents.slice, for the reason in agents' factory/daemon.mjs. No bare-exec fallback.
 import { claudeBin } from "./claude-bin.js";
 import { procStat } from "./stacks/process.js";
 import { die, type RunResult } from "./util.js";

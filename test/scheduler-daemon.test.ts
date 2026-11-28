@@ -5,7 +5,10 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { daemonAlive, nextDue, runAlive } from "../src/scheduler/daemon.js";
 import { isScheduler, stateFile } from "../src/scheduler/state.js";
-import { startStamp } from "../src/stacks/process.js";
+import { processStart, type StartStamp } from "../src/stacks/process.js";
+
+// A stamp as main kept it in state files, one string.
+const oneString = (s: StartStamp) => (process.platform === "linux" ? `${s.boot}:${s.start}` : s.start);
 import { openWorkspace } from "../src/workspace.js";
 import { tempWorkspace } from "./helpers.js";
 import { every } from "../src/scheduler/launchd.js";
@@ -55,33 +58,35 @@ test("runAlive: the recorded run, not whatever holds its pid now", async () => {
   const other = spawn("sleep", ["30"]);
   const pid = other.pid as number;
   try {
-    const stamp = startStamp(pid);
+    const stamp = processStart(pid);
     assert.ok(stamp, "a live process has a stamp");
-    assert.equal(startStamp(pid), stamp, "and it does not change");
+    assert.deepEqual(processStart(pid), stamp, "and it does not change");
     assert.equal(runAlive({ due: "", pid, stamp }), true);
-    assert.equal(runAlive({ due: "", pid, stamp: `${stamp}0` }), false, "a pid reused since the run was spawned");
+    assert.equal(runAlive({ due: "", pid, stamp: { ...stamp, start: `${stamp.start}0` } }), false, "a pid reused since the run was spawned");
+    assert.equal(runAlive({ due: "", pid, stamp: oneString(stamp) }), true, "a state file from before StartStamp");
+    assert.equal(runAlive({ due: "", pid, stamp: `${oneString(stamp)}0` }), false, "and a pid reused since it was written");
     assert.equal(runAlive({ due: "", pid }), true, "no stamp: the pid alone, held off rather than doubled");
     assert.equal(runAlive({ due: "", pid: null, stamp }), false);
   } finally {
     other.kill();
   }
   await new Promise((r) => other.once("exit", r));
-  assert.equal(startStamp(pid), null);
+  assert.equal(processStart(pid), null);
   assert.equal(runAlive({ due: "", pid, stamp: "x" }), false, "a pid that is gone");
 });
 
-test("startStamp: ps's start time does not move with TZ", () => {
+test("processStart: ps's start time does not move with TZ", () => {
   // the ps path, which macOS takes; Linux's procps prints lstart too
   const real = process.platform;
   const tz = process.env.TZ;
   Object.defineProperty(process, "platform", { value: "testos" });
   try {
     process.env.TZ = "Europe/Helsinki";
-    const a = startStamp(process.pid);
+    const a = processStart(process.pid);
     process.env.TZ = "America/Los_Angeles";
-    const b = startStamp(process.pid);
+    const b = processStart(process.pid);
     assert.ok(a);
-    assert.equal(a, b);
+    assert.deepEqual(a, b);
   } finally {
     Object.defineProperty(process, "platform", { value: real });
     if (tz === undefined) delete process.env.TZ;
@@ -92,7 +97,7 @@ test("startStamp: ps's start time does not move with TZ", () => {
 test("runAlive: a lookup that fails counts as alive, and is reported", () => {
   const seen: unknown[] = [];
   // the ps path with no ps to run
-  const r = { due: "", pid: process.pid, stamp: "x" };
+  const r = { due: "", pid: process.pid, stamp: { boot: null, start: "x" } };
   const real = process.platform;
   Object.defineProperty(process, "platform", { value: "testos" });
   const path = process.env.PATH;
@@ -115,8 +120,10 @@ test("isScheduler: the pid the workspace's state file names, with the start stam
     writeFileSync(stateFile(ws), JSON.stringify({ at: new Date().toISOString(), checkSeconds: 30, jobs: {}, ...v }));
   };
   assert.equal(isScheduler(ws, process.pid), false, "no state file");
-  write({ pid: process.pid, stamp: startStamp(process.pid) });
+  write({ pid: process.pid, stamp: processStart(process.pid) });
   assert.equal(isScheduler(ws, process.pid), true);
+  write({ pid: process.pid, stamp: oneString(processStart(process.pid)!) });
+  assert.equal(isScheduler(ws, process.pid), true, "a state file from before StartStamp");
   assert.equal(isScheduler(ws, process.ppid), false, "another pid");
   write({ pid: process.pid, stamp: "an-earlier-boot:12345" });
   assert.equal(isScheduler(ws, process.pid), false, "a pid recycled since, as by another workspace's scheduler");

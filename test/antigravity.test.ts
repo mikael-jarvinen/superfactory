@@ -15,7 +15,7 @@ import { permissionOutcome, READ_ONLY_KINDS, readOnly } from "../src/backends/re
 import { ConfigError, loadConfig } from "../src/config.js";
 import { hook, senderName } from "../src/hooks/wake.js";
 import { launchSpec } from "../src/launch.js";
-import { currentBoot, procStat } from "../src/stacks/process.js";
+import { currentBoot, processStart, procStat } from "../src/stacks/process.js";
 import { openWorkspace } from "../src/workspace.js";
 import { TOML, tempWorkspace, until } from "./helpers.js";
 
@@ -600,6 +600,18 @@ test("with no scope, a stale state from another boot never has its supervisor's 
   } finally {
     kill9([member]);
   }
+});
+
+test("a state.json from before StartStamp, its stamp one string, is up only while that string is its pid's start", () => {
+  const st = processStart(process.pid)!;
+  const oneString = process.platform === "linux" ? `${st.boot}:${st.start}` : st.start;
+  staleState("agy-0123456789b0", "old", process.pid, oneString);
+  const row = { ...readState("agy-0123456789b0"), state: "idle" } as any;
+  assert.equal(sessionAlive(row), true, "the same process");
+  assert.equal(sessionAlive({ ...row, stamp: `${oneString}0` }), false, "a pid reused since, after a reboot say");
+  assert.equal(sessionAlive({ ...row, stamp: "an-earlier-boot:12345" }), false);
+  assert.equal(sessionAlive({ ...row, stamp: 7 }), false, "a stamp that is neither form");
+  rmSync(sessionDir("agy-0123456789b0"), { recursive: true, force: true });
 });
 
 test("with no scope and no boot id, the supervisor's group is never killed", { skip: process.platform !== "linux" }, () => withBoot("", async () => {

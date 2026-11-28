@@ -1,10 +1,11 @@
 // A Claude agent's deny rules, safety hooks and MCP servers, from its rendered settings and MCP
 // config, applied to agy's tool calls: by agy's own PreToolUse hook (`factory hook agy`) before
 // every call, asked or not, and by the supervisor's permission handler for every call that asks.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import { dirname, join, resolve } from "node:path";
-import { hook as guardHook, tokenize } from "../hooks/guard.js";
+import { hook as guardHook, lineCommands, tokenize } from "../hooks/guard.js";
 import { hook as markedCommentsHook } from "../hooks/marked-comments.js";
 import { hook as noDialogsHook } from "../hooks/no-dialogs.js";
 import { hook as noSideChannelsHook } from "../hooks/no-side-channels.js";
@@ -24,16 +25,12 @@ export interface ClaudeCall {
 
 const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
 
-// An MCP server's name as agy writes it in a tool's name, `mcp_<server>_<tool>`.
+// A server's name in agy's `mcp_<server>_<tool>`, and in Claude's `mcp__<server>__<tool>`.
 const mcpKey = (server: string) => server.replace(/[^A-Za-z0-9]/g, "_");
+const claudeKey = (server: string) => server.replace(/[^A-Za-z0-9_-]/g, "_");
 
-// agy's call as the Claude tool that does the same; a refusal when the call cannot be held to the
-// rules Claude's would be; or null when there is no Claude counterpart. By name and arguments, as
-// agy's hook gets no kind. agy 1.5.19's tools, from its own listing: run_command {CommandLine},
-// write_file {Path, Content}, edit_file {Path, Target, Replacement}, read_file {Path}, search_web
-// {query}, list_resources {ServerName}, read_resource {ServerName, Uri}, and each MCP tool as
-// mcp_<server>_<tool> with the tool's own arguments and a toolSummary. It has no move, rename,
-// delete or URL-reading tool; a move moves by run_command, where the guard judges both paths.
+// agy's call as the Claude tool that does the same, a refusal, or null for no counterpart, by name
+// and arguments (the hook gets no kind). agy 1.5.19 has no move, delete or URL-reading tool.
 export function claudeCall(name: string, args: Record<string, unknown>, mcp: readonly string[] = []): ClaudeCall | { refused: string } | null {
   const command = str(args.CommandLine) ?? str(args.Command);
   if (command !== null) return { tool_name: "Bash", tool_input: { command } };
@@ -48,7 +45,7 @@ export function claudeCall(name: string, args: Record<string, unknown>, mcp: rea
     const s = mcp.filter((m) => name.startsWith(`mcp_${mcpKey(m)}_`)).sort((a, b) => b.length - a.length)[0];
     if (s === undefined) return { refused: `${name} is not a tool of an MCP server ${given(mcp)}` };
     const { toolSummary: _, ...input } = args;
-    return { tool_name: `mcp__${s}__${name.slice(`mcp_${mcpKey(s)}_`.length)}`, tool_input: input };
+    return { tool_name: `mcp__${claudeKey(s)}__${name.slice(`mcp_${mcpKey(s)}_`.length)}`, tool_input: input };
   }
   if (/fetch|url/.test(name)) {
     const url = str(args.Url) ?? str(args.url) ?? str(args.URL);
@@ -107,55 +104,18 @@ export function loadRules(file: string, mcpConfig?: string): Rules {
   return { file, deny, hooks, mcp: mcpServerNames(mcpConfig) };
 }
 
-const SEPARATOR = /^[;&|()]+$/;
-
-// The commands of a line, at the shell's control operators and inside $(...) and backticks, as
-// Claude matches a Bash rule against each command of a line; null for a line that cannot be parsed.
-function commands(line: string): string[] | null {
-  let toks;
-  try {
-    toks = tokenize(line);
-  } catch {
-    return null;
-  }
-  const out: string[] = [];
-  let cur: string[] = [];
-  let tick = false;
-  const end = (): boolean => {
-    const c = cur.join(" ");
-    if (c) out.push(c);
-    if (tick) for (const m of c.matchAll(/`([^`]*)`/g)) {
-      const inner = commands(m[1] as string);
-      if (inner === null) return false;
-      out.push(...inner);
-    }
-    [cur, tick] = [[], false];
-    return true;
-  };
-  for (const t of toks) {
-    if (t.op && SEPARATOR.test(t.t)) {
-      if (!end()) return null;
-      continue;
-    }
-    cur.push(t.t);
-    tick ||= !!t.tick;
-    for (const s of t.subs ?? []) {
-      const inner = commands(s);
-      if (inner === null) return null;
-      out.push(...inner);
-    }
-  }
-  return end() ? out : null;
-}
-
 const globRe = (g: string, star: string) => g.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*\*\/?|\*/g, (m) => (m === "*" ? star : ".*"));
 
 function bashRule(spec: string, command: string): boolean {
   // `x:*` is the older prefix form; `x *` matches x alone too
   const pat = spec.endsWith(":*") ? `${spec.slice(0, -2)} *` : spec;
   const re = new RegExp(`^${globRe(pat, ".*").replace(/ \.\*$/, "(?: .*)?")}$`, "s");
-  // a line that cannot be parsed is refused, as the guard refuses it
-  return commands(command)?.some((c) => re.test(c)) ?? true;
+  // each command of the line, as Claude matches a Bash rule; an unparseable line is refused
+  try {
+    return lineCommands(command).some((w) => re.test(w.join(" ")));
+  } catch {
+    return true;
+  }
 }
 
 function pathRule(spec: string, file: string, base: string): boolean {
@@ -168,6 +128,8 @@ function denied(rules: Rules, call: ClaudeCall, cwd: string): string | null {
   const tool = call.tool_name === "Write" ? "Edit" : call.tool_name;
   const file = str(call.tool_input.file_path) ?? str(call.tool_input.path);
   for (const r of rules.deny) {
+    // mcp__<server>, or mcp__<server>__*, is every tool of the server
+    if (r.startsWith("mcp__") && (call.tool_name === r || call.tool_name.startsWith(`${r.replace(/__\*$/, "")}__`))) return r;
     const m = /^([\w-]+)(?:\((.*)\))?$/s.exec(r);
     if (!m) continue;
     const [, name, spec] = m as unknown as [string, string, string | undefined];
@@ -251,21 +213,35 @@ export interface HookDecision {
   reason?: string;
 }
 
-export function hookDecisions(file: string): Map<string, HookDecision> {
+// The decisions in a hook log so far, each read going on from where the last stopped.
+export function hookDecisions(file: string): () => Map<string, HookDecision> {
   const out = new Map<string, HookDecision>();
-  let text = "";
-  try {
-    text = readFileSync(file, "utf8");
-  } catch {
-    return out;
-  }
-  for (const l of text.split("\n")) {
+  let at = 0;
+  let rest = "";
+  const utf8 = new StringDecoder("utf8");
+  return () => {
+    let fd: number;
     try {
-      const d = JSON.parse(l) as HookDecision;
-      if (typeof d?.id === "string" && d.id) out.set(d.id, d);
-    } catch {}
-  }
-  return out;
+      fd = openSync(file, "r");
+    } catch {
+      return out;
+    }
+    try {
+      const buf = Buffer.alloc(64 << 10);
+      for (let n; (n = readSync(fd, buf, 0, buf.length, at)) > 0; at += n) rest += utf8.write(buf.subarray(0, n));
+    } finally {
+      closeSync(fd);
+    }
+    const lines = rest.split("\n");
+    rest = lines.pop() ?? "";
+    for (const l of lines) {
+      try {
+        const d = JSON.parse(l) as HookDecision;
+        if (typeof d?.id === "string" && d.id) out.set(d.id, d);
+      } catch {}
+    }
+    return out;
+  };
 }
 
 // agy's PreToolUse hook, `factory hook agy`, run on every call before it runs, asked or not.

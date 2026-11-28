@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { Receipts } from "../board/inbox.js";
 import { type ServeOptions, pidFile, serve } from "../board/server.js";
 import type { Workspace } from "../workspace.js";
-import { startStamp } from "../stacks/process.js";
+import { processStart } from "../stacks/process.js";
 import { nextDue, runAlive } from "./daemon.js";
 import { type Job, environment, jobs } from "./launchd.js";
 import { JOB_ENV } from "../scope.js";
@@ -63,7 +63,7 @@ export async function runScheduler(ws: Workspace, opts: RunOptions = {}): Promis
     runAlive(runs[label] as JobRun, (e) => log(`job ${label}: cannot tell whether pid ${runs[label]?.pid} is still the run (${(e as Error).message}); counting it as running`));
 
   // its own start stamp, so a reader can tell this process from a later one given its pid
-  const stamp = startStamp(process.pid);
+  const stamp = processStart(process.pid);
   const writeState = () => {
     const p = stateFile(ws);
     mkdirSync(dirname(p), { recursive: true });
@@ -87,7 +87,7 @@ export async function runScheduler(ws: Workspace, opts: RunOptions = {}): Promis
     r.stamp = null;
     if (child.pid) {
       try {
-        r.stamp = startStamp(child.pid);
+        r.stamp = processStart(child.pid);
       } catch (e) {
         log(`job ${j.label}: no start stamp for pid ${child.pid} (${(e as Error).message}); a restarted scheduler will go by the pid alone`);
       }

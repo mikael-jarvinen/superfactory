@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
@@ -9,7 +9,7 @@ import { after, test } from "node:test";
 import { stacksFile } from "../src/board/server.js";
 import { leftWork, reviewOnly } from "../src/fleet.js";
 import { allRecs, loadRec, saveRec, transition } from "../src/state.js";
-import { alive, currentBoot, pidFromFile, processStart, writePidFile } from "../src/stacks/process.js";
+import { alive, currentBoot, living, pidFromFile, processStart, readPidFile, stopDetached, writePidFile } from "../src/stacks/process.js";
 import { run } from "../src/util.js";
 import { releaseForReview, slotless } from "../src/stacks/engine.js";
 import { ensureWorktree, git } from "../src/worktree.js";
@@ -388,11 +388,16 @@ test("boot: up only for the slots that do not answer, the reserved one included,
   writeFileSync(join(ws.logsDir, "stacks", "boot.lock"), `${process.pid}\n${JSON.stringify(processStart(process.pid))}\n`);
   assert.match((await boot()).stdout, new RegExp(`another boot is running, pid ${process.pid}`));
   assert.deepEqual(calls(dir), []);
-  // a lock with no start stamp, or another process's, is no one's
-  for (const lock of [`${process.pid}\n`, `${process.pid}\n${JSON.stringify({ boot: currentBoot(), start: "1" })}\n`]) {
-    writeFileSync(join(ws.logsDir, "stacks", "boot.lock"), lock);
-    assert.doesNotMatch((await boot()).stdout, /another boot is running/);
-  }
+  // a lock from before stamps is held while its pid started before the lock was written
+  const lockFile = join(ws.logsDir, "stacks", "boot.lock");
+  writeFileSync(lockFile, `${process.pid}\n`);
+  assert.match((await boot()).stdout, new RegExp(`another boot is running, pid ${process.pid}`));
+  // and is no one's once its pid is a later process; so is another process's stamp
+  writeFileSync(lockFile, `${process.pid}\n`);
+  utimesSync(lockFile, new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000));
+  assert.doesNotMatch((await boot()).stdout, /another boot is running/);
+  writeFileSync(lockFile, `${process.pid}\n${JSON.stringify({ boot: currentBoot(), start: "1" })}\n`);
+  assert.doesNotMatch((await boot()).stdout, /another boot is running/);
 });
 
 async function freePort(): Promise<number> {
@@ -490,18 +495,60 @@ test("a pid file names its pid by the start stamp it records, whatever the wall 
   after(() => rmSync(dir, { recursive: true, force: true }));
   const f = join(dir, "x.pid");
   writePidFile(f, process.pid);
-  assert.equal(pidFromFile(f), process.pid);
+  assert.deepEqual(readPidFile(f), { pid: process.pid, ours: true });
   // a forward clock step since the write looks like an mtime long before the process started
   utimesSync(f, new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000));
   assert.equal(pidFromFile(f), process.pid);
   utimesSync(f, new Date(Date.now() + 86_400_000), new Date(Date.now() + 86_400_000));
   assert.equal(pidFromFile(f), process.pid);
-  // the pid reused by another process, a stamp from another boot, a file with no stamp, a dead pid
+  // the pid reused by another process, a stamp from another boot, a dead pid
   const start = processStart(process.pid)!;
-  for (const text of [`${process.pid}\n${JSON.stringify({ ...start, start: "1" })}\n`, `${process.pid}\n${JSON.stringify({ ...start, boot: "other" })}\n`, `${process.pid}\n`, `${process.pid}\nnot json\n`, "999999999\n{}\n"]) {
+  for (const text of [`${process.pid}\n${JSON.stringify({ ...start, start: "1" })}\n`, `${process.pid}\n${JSON.stringify({ ...start, boot: "other" })}\n`, "999999999\n{}\n", "999999999\n"]) {
     writeFileSync(f, text);
+    assert.equal(readPidFile(f)?.ours, false, text);
     assert.equal(pidFromFile(f), null, text);
+  }
+  // a stamp that cannot be read leaves a live pid undecided, which a lock counts as its holder
+  for (const text of [`${process.pid}\nnot json\n`, `${process.pid}\n{}\n`]) {
+    writeFileSync(f, text);
+    assert.deepEqual(readPidFile(f), { pid: process.pid, ours: null }, text);
+    assert.equal(pidFromFile(f), process.pid, text);
   }
   assert.equal(start.boot, currentBoot());
   assert.throws(() => writePidFile(f, process.pid, "wx"), /EEXIST/);
+});
+
+test("a one-line pid file, from before stamps, is its pid's while that started before the file was written", () => {
+  const dir = tempWorkspace();
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = join(dir, "x.pid");
+  writeFileSync(f, `${process.pid}\n`);
+  assert.deepEqual(readPidFile(f), { pid: process.pid, ours: true });
+  utimesSync(f, new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000));
+  assert.deepEqual(readPidFile(f), { pid: process.pid, ours: false }, "a later process at the pid");
+});
+
+test("a stop kills the server a one-line pid file names, and never removes a file whose live pid is undecided", () => {
+  const dir = tempWorkspace();
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = join(dir, "x.pid");
+  const child = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+  after(() => {
+    try {
+      process.kill(child.pid!, "SIGKILL");
+    } catch {
+      // gone
+    }
+  });
+  writeFileSync(f, `${child.pid}\n{}\n`);
+  assert.throws(() => stopDetached(f, 1000), /names pid \d+, which is alive and cannot be told from a later process/);
+  assert.ok(existsSync(f) && alive(child.pid!), "the file and its server are left");
+  writeFileSync(f, `${child.pid}\n`);
+  utimesSync(f, new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000));
+  assert.equal(stopDetached(f, 1000), "nothing was running");
+  assert.ok(!existsSync(f) && alive(child.pid!), "a later process at the pid is not killed");
+  writeFileSync(f, `${child.pid}\n`);
+  assert.equal(stopDetached(f, 1000), `stopped ${child.pid} and its children`);
+  assert.ok(!existsSync(f));
+  assert.ok(!living(child.pid!), "gone, or a zombie for this process to reap");
 });

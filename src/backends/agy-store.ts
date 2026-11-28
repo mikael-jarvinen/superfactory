@@ -1,7 +1,4 @@
-// Where Antigravity sessions live on disk. sessions/<id>/ holds spec.json, state.json (its row,
-// rewritten by the supervisor on every change), inbox/ (one file per message, oldest name first),
-// supervisor.log, agy.log and acp.jsonl. Transcripts are under projects/, by cwd as Claude's are,
-// in the lines board/analytics.ts reads.
+// Antigravity sessions on disk: sessions/<id>/ per session, transcripts under projects/ by cwd.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";

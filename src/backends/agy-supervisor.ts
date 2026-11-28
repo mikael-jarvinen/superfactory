@@ -118,9 +118,7 @@ export interface CallSeen {
   input?: { name: string; args: Record<string, unknown> };
 }
 
-// The kind a call is held to: a kind-less call not yet asked takes the first kind it gives; after
-// that only the stricter, so a call once seen as not read-only, or asked with no kind, cannot pass
-// off a later "read". agy 1.5.19 always repeats one kind; this is for an agy that does not.
+// A call once seen as not read-only, or asked with no kind, cannot pass off a later "read".
 export function stricterKind(prev: CallSeen | undefined, now: unknown): unknown {
   if (!prev || (prev.kind === undefined && !prev.asked)) return now;
   if (now === undefined || !readOnly(prev.kind)) return prev.kind;
@@ -129,15 +127,11 @@ export function stricterKind(prev: CallSeen | undefined, now: unknown): unknown 
 
 export const HOOK_DENIED = "tool call denied by pre-tool hook: superfactory: ";
 
-// Whether agy's own report says the call never started: it failed with the text agy gives a call
-// its PreToolUse hook denied, and `factory hook agy` logged a deny for that call's id. agy 1.5.19
-// reports such a call in_progress then failed, never pending.
+// A call agy's hook denied: failed, with agy's text for it, and a logged deny for its id.
 export const neverRan = (status: unknown, output: unknown, hookDeny: boolean): boolean =>
   status === "failed" && hookDeny && typeof output === "string" && output.startsWith(HOOK_DENIED);
 
-// Why the session ends over a call, or null. One that is not read-only trips it by ending without
-// being asked, or completing after a denial; an allowed read-only call, by changing its kind.
-// Fails closed: a call with no kind is not read-only.
+// Why the session ends over a call, or null. A call with no kind is not read-only.
 export function tripped(c: CallSeen, status: unknown, kindChanged: boolean, output?: unknown, hookDeny = false): string | null {
   if (readOnly(c.kind)) return null;
   if (c.allowed && kindChanged) return `changed its kind to ${String(c.kind)} after it was allowed as read-only`;
@@ -148,8 +142,7 @@ export function tripped(c: CallSeen, status: unknown, kindChanged: boolean, outp
   return null;
 }
 
-// The only mode the session may be in: agy's others approve edits or commands without asking, or
-// ("plan") are not the mode asked for.
+// The only mode the session may be in: agy's others approve without asking.
 export const HELD_MODE = "default";
 
 export function modeOf(opts: unknown, modes: unknown): { current: unknown; offersDefault: boolean; via: "config"; id: string } | { current: unknown; offersDefault: boolean; via: "modes" } | undefined {
@@ -165,7 +158,11 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
   const dir = sessionDir(spec.id);
   mkdirSync(inboxDir(spec.id), { recursive: true });
   writeJson(join(dir, "spec.json"), spec);
+  // Known limit: agy runs the hook as the agent's own user, with the agent's environment, so there
+  // is nowhere the hook can log that the agent cannot write. A deny forged here for a call id it
+  // predicts, with agy's failure text, gets that unasked call past the tripwire.
   const hookLog = join(dir, "hook.jsonl");
+  const decisions = hookDecisions(hookLog);
   // Every process agy starts stays in the scope's cgroup whatever its parent, group or session, so
   // that is what an end kills; without a scope, the supervisor's process group.
   const cg = ownCgroup();
@@ -329,7 +326,7 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     const prev = calls.get(id);
     const c: CallSeen = { kind: stricterKind(prev, kind), asked: prev?.asked ?? false, allowed: prev?.allowed ?? false, ...(prev?.input ? { input: prev.input } : {}) };
     calls.set(id, c);
-    const hookDeny = status === "failed" && hookDecisions(hookLog).get(id)?.decision === "deny";
+    const hookDeny = status === "failed" && decisions().get(id)?.decision === "deny";
     const why = tripped(c, status, prev !== undefined && c.kind !== prev.kind, output, hookDeny);
     if (why) fail(`agy's tool call ${id} (${String(c.kind ?? "no kind")}) is not read-only and ${why}; the session cannot be kept read-only`);
   };

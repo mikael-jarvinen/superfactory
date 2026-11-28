@@ -1,6 +1,4 @@
-// Which CLI runs an agent's sessions; a Transport says where. Written for both kinds of CLI: one
-// that keeps its own sessions (Claude's daemon), and one that lives only as long as whoever holds
-// its stdio (`agy acp`), whose backend runs a detached supervisor per session.
+// Which CLI runs an agent's sessions; a Transport says where.
 import type { RoleName } from "../config.js";
 import type { PlanFetch } from "../board/plan-usage.js";
 import type { Session } from "../fleet.js";
@@ -18,7 +16,6 @@ export interface LaunchSpec {
   // The file installSettings wrote, or null for a backend that takes no settings file.
   settings: string | null;
   addDirs: string[];
-  // The session's name in the CLI's own remote control.
   remoteControl?: string;
   mcpConfig?: string;
   model?: string;
@@ -30,32 +27,26 @@ export interface LaunchSpec {
 export interface AgentBackend extends BackendCapabilities {
   readonly name: string;
 
-  // The arguments of a background start, which start() runs on the session's machine.
   launchArgs(spec: LaunchSpec): string[];
-  // Returns the session's id, or "?" when the CLI printed none, once the session is held by
-  // something that outlives the caller: the CLI's daemon, or the backend's supervisor.
+  // The session's id, or "?", once something that outlives the caller holds the session.
   start(req: StartRequest, appendixPath: string | null): string;
   stop(id: string, remove: boolean): void;
   // Where to look when a start does not come up, for the error that says so.
   logsHint(id: string): string;
 
-  // sessions() throws ListingTimedOut (remote.ts) on a listing that hangs; sessionsAsync()
-  // resolves to an empty list on any failure. alive() probes the process behind a row of its own.
+  // sessions() throws ListingTimedOut on a hang; sessionsAsync() resolves to [] on any failure.
   sessions(includeDone?: boolean): Session[];
   sessionsAsync(): Promise<Session[]>;
   alive(s: Session | null | undefined): s is Session;
   // Busy: a session in a turn, which a stop cuts short. Any other live session is idle.
   midTurn(s: Session): boolean;
 
-  // messageTool is the tool a session sends messages with, before which the wake hook starts a
-  // recipient that is off; null for none. deliver, for a backend that tool cannot reach, puts a
-  // message in a live session as its next prompt; the wake hook calls it.
+  // deliver puts a message in a live session as its next prompt, where messageTool cannot reach it.
   readonly messageTool: string | null;
   deliver?(s: Session, text: string, from?: string): void;
 
   installSettings?(ws: Workspace, s: SessionSettings): string;
 
-  // transcriptAt: when a session last wrote its transcript.
   transcriptsDir(): string;
   projectDir(cwd: string): string;
   transcriptAt(s: Session): number | undefined;

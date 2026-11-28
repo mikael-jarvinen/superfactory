@@ -401,7 +401,8 @@ function simpleCommands(toks: Tok[], bodies: string[] = [], ticks: "refuse" | "p
   };
   // what runs inside a substitution in a word: a quoted "$(...)" here, a backtick is refused
   const inner = (k: Tok | undefined) => {
-    for (const body of k?.subs ?? []) if (!/^\(.*\)$/s.test(body)) out.push(...simpleCommands(tokenize(body), bodies, ticks)); // $((...)) is arithmetic
+    for (const body of k?.subs ?? [])
+      for (const line of /^\(.*\)$/s.test(body) ? bodySubstitutions(body.slice(1, -1)) : [body]) out.push(...simpleCommands(tokenize(line), bodies, ticks));
     if (k?.tick && ticks === "refuse") refuse("backtick command substitution");
   };
   const open = () => {
@@ -2143,7 +2144,7 @@ function checkScheduled(name: string, words: string[], texts: string[], ctx: Gua
 }
 
 // The command lines of the $(...) and `...` in an unquoted heredoc's body, which bash runs as it reads
-// it; $((...)) is arithmetic.
+// it; $((...)) is arithmetic, and only what it substitutes runs.
 function bodySubstitutions(body: string): string[] {
   const out: string[] = [];
   for (let i = 0; i < body.length; i++) {
@@ -2170,10 +2171,35 @@ function bodySubstitutions(body: string): string[] {
       }
       if (j >= body.length) refuse("cannot parse quoting (No closing parenthesis)");
       const inner = body.slice(i + 2, j);
-      if (!/^\(.*\)$/s.test(inner)) out.push(inner);
+      if (/^\(.*\)$/s.test(inner)) out.push(...bodySubstitutions(inner.slice(1, -1)));
+      else out.push(inner);
       i = j;
     }
   }
+  return out;
+}
+
+// A line with each heredoc's body taken out and kept by its number, which takes the delimiter's
+// place after its own `<<`; and the command lines an unquoted body's substitutions run.
+function heredocsOut(cmd: string): { text: string; bodies: string[]; runs: string[] } {
+  let text = cmd;
+  const bodies: string[] = [];
+  const runs: string[] = [];
+  for (let h = nextHeredoc(text, 0); h; h = nextHeredoc(text, h.start + 1)) {
+    if (!h.quoted) runs.push(...bodySubstitutions(h.body));
+    const header = `<< HEREDOC${bodies.push(h.body) - 1}${h.rest}`;
+    text = text.slice(0, h.start) + header + "\n" + text.slice(h.end);
+  }
+  return { text, bodies, runs };
+}
+
+// The words of each simple command a line runs, as the guard reads the line: at its control
+// operators, inside $(...), <(...), >(...), backticks and heredoc bodies, and what a $((...))
+// substitutes. Throws on a line that does not parse.
+export function lineCommands(line: string): string[][] {
+  const { text, bodies, runs } = heredocsOut(line);
+  const out = simpleCommands(tokenize(text), bodies, "pass").map((c) => c.words).filter((w) => w.length);
+  for (const body of [...runs, ...backtickBodies(text)]) out.push(...lineCommands(body));
   return out;
 }
 
@@ -2184,13 +2210,8 @@ function checkCommand(cmd: string, ctx: GuardContext): void {
   // after the closing delimiter stays: without it the next line was read as the header's arguments.
   // Each body is kept by its number, which takes the delimiter's place after its own `<<`, so the
   // body is the stdin of the command that opens it (`bash < x.sh <<'E' | cat`).
-  let text = cmd;
-  const bodies: string[] = [];
-  for (let h = nextHeredoc(text, 0); h; h = nextHeredoc(text, h.start + 1)) {
-    if (!h.quoted) for (const body of bodySubstitutions(h.body)) checkCommand(body, ctx);
-    const header = `<< HEREDOC${bodies.push(h.body) - 1}${h.rest}`;
-    text = text.slice(0, h.start) + header + "\n" + text.slice(h.end);
-  }
+  const { text, bodies, runs } = heredocsOut(cmd);
+  for (const body of runs) checkCommand(body, ctx);
   // the comment rule, over the whole line so a cd before a gh is seen (readonly refuses gh writes)
   if (ctx.policy !== "readonly" && namesGh(cmd)) checkComments(cmd);
   const pipe = pipeTracker();

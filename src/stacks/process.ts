@@ -59,9 +59,10 @@ export function alive(pid: number): boolean {
   }
 }
 
-// The pid a pid file names, while it is still the process the file was written for (writePidFile):
-// its start stamp must be the one recorded, so a reused pid, or a file with no stamp, is no one's.
-export function pidFromFile(file: string): number | null {
+// The pid a pid file names, and whether it is still the process the file was written for; ours is
+// null when a live pid cannot be told either way. A one-line file, from before stamps, is judged
+// as it was then: a process that started after the file was written is not its.
+export function readPidFile(file: string): { pid: number; ours: boolean | null } | null {
   let lines: string[];
   try {
     lines = readFileSync(file, "utf8").split("\n");
@@ -70,13 +71,43 @@ export function pidFromFile(file: string): number | null {
   }
   const pid = Number.parseInt(lines[0] ?? "", 10);
   if (!Number.isInteger(pid) || pid <= 1) return null;
+  if (!living(pid)) return { pid, ours: false };
+  if (!lines[1]) return { pid, ours: startedBefore(pid, file) };
   let recorded: unknown;
   try {
-    recorded = JSON.parse(lines[1] ?? "");
+    recorded = JSON.parse(lines[1]);
+  } catch {
+    return { pid, ours: null };
+  }
+  if (!isStartStamp(recorded)) return { pid, ours: null };
+  try {
+    return { pid, ours: sameStart(recorded, processStart(pid)) };
+  } catch {
+    return { pid, ours: null };
+  }
+}
+
+// The holder a lock file names: its pid, unless that is decided to be another process now.
+export function pidFromFile(file: string): number | null {
+  const r = readPidFile(file);
+  return r && r.ours !== false ? r.pid : null;
+}
+
+// Whether pid started no later than file was last written (ps's etime against the mtime), or null
+// when ps or the file cannot say.
+function startedBefore(pid: number, file: string): boolean | null {
+  const r = run("ps", ["-o", "etime=", "-p", String(pid)], { env: psEnv() });
+  const etime = r.stdout.trim();
+  if (!etime && r.status !== 0 && !r.stderr.trim()) return false; // gone since
+  if (r.status !== 0 || !/^(\d+-)?(\d+:)?\d+:\d+$/.test(etime)) return null;
+  let mtime: number;
+  try {
+    mtime = statSync(file).mtimeMs;
   } catch {
     return null;
   }
-  return sameStart(recorded, processStart(pid)) ? pid : null;
+  // etime counts whole seconds, so allow the rounding
+  return Date.now() - seconds(etime) * 1000 <= mtime + 2000;
 }
 
 // A pid file: the pid, then its start stamp. With flag "wx", only if there is none.
@@ -146,11 +177,12 @@ export const isStartStamp = (v: unknown): v is StartStamp =>
 
 export const sameStart = (a: unknown, b: StartStamp | null): boolean => isStartStamp(a) && b !== null && a.boot === b.boot && a.start === b.start;
 
-// processStart as one string, as the scheduler's state files keep it.
-export function startStamp(pid: number): string | null {
+// Whether pid is still the process a stamp was recorded from. A string is the one-string form
+// state files kept before StartStamp, compared in that form.
+export function stampMatches(recorded: unknown, pid: number): boolean {
+  if (typeof recorded !== "string") return sameStart(recorded, processStart(pid));
   const s = processStart(pid);
-  if (!s) return null;
-  return process.platform === "linux" ? `${s.boot}:${s.start}` : s.start;
+  return s !== null && recorded === (process.platform === "linux" ? `${s.boot}:${s.start}` : s.start);
 }
 
 // Alive and not a zombie, which still answers kill(pid, 0) but no signal can end further.
@@ -269,15 +301,17 @@ export function currentBoot(): string | null {
 }
 
 export function stopDetached(pidFile: string, graceMs = 10_000): string {
-  const pid = pidFromFile(pidFile);
-  if (pid === null) {
+  const r = readPidFile(pidFile);
+  if (r?.ours === null)
+    die(`${pidFile} names pid ${r.pid}, which is alive and cannot be told from a later process given that pid: stop it yourself, then remove the file`);
+  if (!r?.ours) {
     rmSync(pidFile, { force: true });
     return "nothing was running";
   }
-  const ok = killTree(pid, graceMs);
+  const ok = killTree(r.pid, graceMs);
   rmSync(pidFile, { force: true });
-  if (!ok) die(`pid ${pid} or one of its children survived SIGKILL`);
-  return `stopped ${pid} and its children`;
+  if (!ok) die(`pid ${r.pid} or one of its children survived SIGKILL`);
+  return `stopped ${r.pid} and its children`;
 }
 
 // Starts cmd detached, its stdout and stderr appended to log, and returns its pid: a session
