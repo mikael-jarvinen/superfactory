@@ -89,7 +89,9 @@ const table: [GuardContext, number, string[]][] = [
   [ro, REFUSE, ["(ls); git commit -m x", "timeout 5 git commit -m x", "env GIT_DIR=/x/.git git log"]],
   [ro, ALLOW, ["timeout 5 git log -1", "npm test 2>&1", "grep '|' f", "grep '>' f"]],
   [pr, REFUSE, ["bash -c 'git push origin main'", "timeout 60 git push origin main", "(ls); git push origin main"]],
-  [pr, ALLOW, ["timeout 600 npm test", "bash -lc 'npm test'"]],
+  [pr, ALLOW, ["timeout 600 npm test", "bash -lc 'npm test'", 'echo "$((1 + 2))"']],
+  // what a quoted $((...)) substitutes runs, in a line and in an unquoted heredoc's body
+  [pr, REFUSE, ['echo "$((1 + $(git push origin main)))"', "cat <<E\n$(( $(git push origin main) ))\nE"]],
   [{ ...ro, writeDirs: ["/w/logs"] }, ALLOW, ["echo x > /w/logs/a", "tee /w/logs/b"]],
   [{ ...ro, writeDirs: ["/w/logs"] }, REFUSE, ["echo x > /w/other", "echo x > /w/logs/../x"]],
 ];

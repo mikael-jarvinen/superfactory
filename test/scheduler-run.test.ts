@@ -9,7 +9,7 @@ import { notesLog } from "../src/board/inbox.js";
 import { failuresLog } from "../src/failures.js";
 import { UNSURE_CHECKS } from "../src/scheduler/run.js";
 import { openWorkspace } from "../src/workspace.js";
-import { CLI, linuxOnly, noCleanup, runningNotZombie, sleep, tempDir, until } from "./helpers.js";
+import { CLI, linuxOnly, mainReads, noCleanup, runningNotZombie, sleep, tempDir, until } from "./helpers.js";
 
 const freePort = () => new Promise<number>((res) => {
   const s = createServer().listen(0, "127.0.0.1", () => {
@@ -207,6 +207,9 @@ test("a restarted scheduler waits for its predecessor's run, and marks it ended 
   await until("up to run", () => t.upRunning());
   const pid = t.state().jobs[UP].pid;
   t.upPids.add(pid);
+  // superfactory before StartStamp, after a back-out, reads the run and the scheduler as theirs
+  assert.equal(t.state().jobs[UP].stamp, mainReads.stamp(pid));
+  assert.equal(t.state().stamp, mainReads.stamp(d.pid as number));
   d.kill("SIGKILL");
   await until("the first scheduler to die", () => d.exitCode !== null || d.signalCode !== null);
   assert.ok(runningNotZombie(pid), "KillMode=process: the run outlives its scheduler");

@@ -12,7 +12,7 @@ import type { Workspace } from "../workspace.js";
 import { die, now, pyDumps, realpathLoose, run, sleep } from "../util.js";
 import { git, HTTPS, registeredWorktrees, worktreePath } from "../worktree.js";
 import { callScript, failed, type Placement } from "./contract.js";
-import { alive, pidFromFile } from "./process.js";
+import { lockHolder, writePidFile } from "./process.js";
 
 // The program owns the slots. A slot is a number from 0 to stacks.<key>.slots; the registry in
 // state/stacks/<stack>.json says which worktree holds each repo's place in it. Everything a slot
@@ -66,24 +66,20 @@ export function slotless(ws: Workspace, stackKey: string, ticket: string, wt: st
 // Allocation reads the registry, runs scripts and writes it back, and two builders starting their
 // stacks at once must not both take the same free slot. The lock covers the other slots' scripts
 // (reclaim, hand-back) but not this slot's own `up`, which can take minutes.
-function withLock<T>(ws: Workspace, stack: string, out: Out, fn: () => T): T {
+export function withLock<T>(ws: Workspace, stack: string, out: Out, fn: () => T, holderOf = lockHolder): T {
   const p = registryPath(ws, stack).replace(/\.json$/, ".lock");
   mkdirSync(dirname(p), { recursive: true });
   let told = false;
   for (const end = Date.now() + 15 * 60_000; ;) {
     try {
-      writeFileSync(p, `${process.pid}\n`, { flag: "wx" });
+      writePidFile(p, process.pid, "wx");
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
-    let holder = 0;
-    try {
-      holder = Number.parseInt(readFileSync(p, "utf8"), 10);
-    } catch {
-      continue;
-    }
-    if (!Number.isInteger(holder) || !alive(holder)) {
+    const holder = holderOf(p);
+    if (holder === "gone") continue;
+    if (holder === "stale") {
       try {
         unlinkSync(p);
       } catch {
@@ -91,10 +87,11 @@ function withLock<T>(ws: Workspace, stack: string, out: Out, fn: () => T): T {
       }
       continue;
     }
-    if (Date.now() > end) die(`${stack}'s slot registry is still held by pid ${holder} after 15 minutes`);
-    if (!told) out(`waiting for ${stack}'s slot registry, held by pid ${holder}`);
+    const who = holder === "busy" ? `a lock file that names no pid (${p})` : `pid ${holder}`;
+    if (Date.now() > end) die(`${stack}'s slot registry is still held by ${who} after 15 minutes`);
+    if (!told) out(`waiting for ${stack}'s slot registry, held by ${who}`);
     told = true;
-    sleep(500);
+    sleep(holder === "busy" ? 50 : 500);
   }
   try {
     return fn();
@@ -738,20 +735,26 @@ export function startBoot(ws: Workspace): string | null {
   return bootLog(ws);
 }
 
-// The pid of another boot holding the lock, or null once this one holds it. pidFromFile ignores a
-// pid that the machine has given to a newer process, as it will after a reboot.
-function holdBootLock(ws: Workspace): number | null {
+// The pid of another boot holding the lock, or null once this one holds it. A lock that names a
+// pid the machine has given to a newer process since, as it will after a reboot, is removed.
+export function holdBootLock(ws: Workspace, holderOf = lockHolder): number | null {
   const p = bootLock(ws);
   mkdirSync(dirname(p), { recursive: true });
-  for (;;) {
+  for (const end = Date.now() + 60_000; ;) {
     try {
-      writeFileSync(p, `${process.pid}\n`, { flag: "wx" });
+      writePidFile(p, process.pid, "wx");
       return null;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
-    const holder = pidFromFile(p);
-    if (holder !== null && holder !== process.pid) return holder;
+    const holder = holderOf(p);
+    if (holder === "gone") continue;
+    if (holder === "busy") {
+      if (Date.now() > end) die(`${p} has named no pid for a minute: remove it if no boot is running`);
+      sleep(50);
+      continue;
+    }
+    if (holder !== "stale" && holder !== process.pid) return holder;
     rmSync(p, { force: true });
   }
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,7 +46,21 @@ mkdirSync(join(fakeClaude, "sockets", "d1"), { recursive: true });
 writeFileSync(join(fakeClaude, "sockets", "d1", "control.sock"), "");
 process.env.CLAUDE_CONFIG_DIR = join(fakeClaude, "config");
 process.env.SF_CC_DAEMON_DIR = join(fakeClaude, "sockets");
+// agy's global hooks file, which an antigravity launch writes (backends/agy-guard.ts)
+process.env.SF_AGY_HOOKS = join(fakeClaude, "agy-hooks.json");
 process.on("exit", () => rmSync(fakeClaude, { recursive: true, force: true }));
+
+// What superfactory before StartStamp (b4444996) reads in the files a rollback leaves to it, so a
+// test can check them against it, Linux only. A state file's stamp it compares to startStamp(pid),
+// `${boot}:${start tick}`; a pid file and a lock it reads with parseInt, then by ps's etime.
+export const mainReads = {
+  stamp(pid: number): string {
+    const boot = process.env.SF_BOOT_ID ?? readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return `${boot}:${stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]}`;
+  },
+  pid: (file: string): number => Number.parseInt(readFileSync(file, "utf8").trim(), 10),
+};
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

@@ -2,7 +2,7 @@
 // A leaf: the board reads it, and must not pull in the scheduler's jobs to do so.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { startStamp } from "../stacks/process.js";
+import { stampMatches } from "../stacks/process.js";
 import type { Workspace } from "../workspace.js";
 
 export const stateFile = (ws: Workspace) => join(ws.runDir, "scheduler.json");
@@ -43,7 +43,7 @@ export function isScheduler(ws: Workspace, pid: number): boolean {
   const s = readState(ws);
   if (s?.pid !== pid || !s.stamp) return false;
   try {
-    return startStamp(pid) === s.stamp;
+    return stampMatches(s.stamp, pid);
   } catch {
     return false;
   }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -9,12 +9,12 @@ import { after, test } from "node:test";
 import { stacksFile } from "../src/board/server.js";
 import { leftWork, reviewOnly } from "../src/fleet.js";
 import { allRecs, loadRec, saveRec, transition } from "../src/state.js";
-import { alive } from "../src/stacks/process.js";
+import { alive, currentBoot, living, lockHolder, processStart, readPidFile, stopDetached, writePidFile } from "../src/stacks/process.js";
 import { run } from "../src/util.js";
-import { releaseForReview, slotless } from "../src/stacks/engine.js";
+import { holdBootLock, releaseForReview, slotless, withLock } from "../src/stacks/engine.js";
 import { ensureWorktree, git } from "../src/worktree.js";
 import { openWorkspace, type Workspace } from "../src/workspace.js";
-import { CLI, factory, tempWorkspace } from "./helpers.js";
+import { CLI, factory, mainReads, tempWorkspace } from "./helpers.js";
 
 const SCRIPT = fileURLToPath(new URL("../../test/fixtures/stack.sh", import.meta.url));
 
@@ -385,9 +385,19 @@ test("boot: up only for the slots that do not answer, the reserved one included,
   assert.match(r.stdout, /app slot 2: answers \(web, api\)/);
   assert.deepEqual(calls(dir), ["up app 0 web=web api=api"], "only the slot that did not answer, on the human's checkouts");
 
-  writeFileSync(join(ws.logsDir, "stacks", "boot.lock"), `${process.pid}\n`);
+  writeFileSync(join(ws.logsDir, "stacks", "boot.lock"), `${process.pid}\n${JSON.stringify(processStart(process.pid))}\n`);
   assert.match((await boot()).stdout, new RegExp(`another boot is running, pid ${process.pid}`));
   assert.deepEqual(calls(dir), []);
+  // a lock from before stamps is held while its pid started before the lock was written
+  const lockFile = join(ws.logsDir, "stacks", "boot.lock");
+  writeFileSync(lockFile, `${process.pid}\n`);
+  assert.match((await boot()).stdout, new RegExp(`another boot is running, pid ${process.pid}`));
+  // and is no one's once its pid is a later process; so is another process's stamp
+  writeFileSync(lockFile, `${process.pid}\n`);
+  utimesSync(lockFile, new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000));
+  assert.doesNotMatch((await boot()).stdout, /another boot is running/);
+  writeFileSync(lockFile, `${process.pid}\n${JSON.stringify({ boot: currentBoot(), start: "1" })}\n`);
+  assert.doesNotMatch((await boot()).stdout, /another boot is running/);
 });
 
 async function freePort(): Promise<number> {
@@ -424,7 +434,7 @@ createServer((_, res) => res.end("ok")).listen(Number(process.argv[2]), "127.0.0
   const pidFile = join(dir, "logs", "web.pid");
   const start = (childFile: string) => ok(factory(dir, ["stack", "run-detached", "--pid-file", pidFile, "--log", join(dir, "logs", "web.log"),
     "--port", String(port), "--", process.execPath, server, String(port), childFile]), "run-detached");
-  const pids = () => [Number(readFileSync(pidFile, "utf8")), Number(readFileSync(join(dir, "child"), "utf8"))] as const;
+  const pids = () => [Number.parseInt(readFileSync(pidFile, "utf8"), 10), Number(readFileSync(join(dir, "child"), "utf8"))] as const;
 
   start(join(dir, "child"));
   ok(factory(dir, ["stack", "wait-http", `http://127.0.0.1:${port}/`, "--timeout", "20"]), "wait-http");
@@ -478,4 +488,120 @@ test("an assistant's item gets the slot it names: never the reserved one, a pinn
   ok(factory(dir, ["stack", "destroy", "--stack", "solo", "--slot", "2"]), "destroy");
   assert.equal(loadRec(ws, "LOCAL-launch")?.assistant_slot, null);
   assert.equal(loadRec(ws, "LOCAL-before")?.assistant_slot?.slot, 1, "the other hold stays");
+});
+
+test("a pid file names its pid by the start stamp it records, whatever the wall clock or the file's mtime says", () => {
+  const dir = tempWorkspace();
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = join(dir, "x.pid");
+  writePidFile(f, process.pid);
+  assert.deepEqual(readPidFile(f), { pid: process.pid, ours: true });
+  assert.equal(mainReads.pid(f), process.pid, "superfactory before stamps reads the pid");
+  // a forward clock step since the write looks like an mtime long before the process started
+  utimesSync(f, new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000));
+  assert.equal(lockHolder(f), process.pid);
+  utimesSync(f, new Date(Date.now() + 86_400_000), new Date(Date.now() + 86_400_000));
+  assert.equal(lockHolder(f), process.pid);
+  // the pid reused by another process, a stamp from another boot, a dead pid
+  const start = processStart(process.pid)!;
+  for (const text of [`${process.pid}\n${JSON.stringify({ ...start, start: "1" })}\n`, `${process.pid}\n${JSON.stringify({ ...start, boot: "other" })}\n`, "999999999\n{}\n", "999999999\n"]) {
+    writeFileSync(f, text);
+    assert.equal(readPidFile(f)?.ours, false, text);
+    assert.equal(lockHolder(f), "stale", text);
+  }
+  // a stamp that cannot be read leaves a live pid undecided, which a lock counts as its holder
+  for (const text of [`${process.pid}\nnot json\n`, `${process.pid}\n{}\n`]) {
+    writeFileSync(f, text);
+    assert.deepEqual(readPidFile(f), { pid: process.pid, ours: null }, text);
+    assert.equal(lockHolder(f), process.pid, text);
+  }
+  assert.equal(start.boot, currentBoot());
+  assert.throws(() => writePidFile(f, process.pid, "wx"), /EEXIST/);
+});
+
+test("a lock file that is gone or names no pid yet is never removed: it may be the next holder's", () => {
+  const dir = tempWorkspace();
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const ws = openWorkspace(dir);
+  const lock = join(ws.stateDir, "stacks", "solo.lock");
+  const boot = join(ws.logsDir, "stacks", "boot.lock");
+  mkdirSync(join(ws.stateDir, "stacks"), { recursive: true });
+  mkdirSync(join(ws.logsDir, "stacks"), { recursive: true });
+  // the holder (here a live process other than this one) as C's lock names it
+  const c = `${process.ppid}\n${JSON.stringify(processStart(process.ppid))}\n`;
+  assert.equal(lockHolder(join(dir, "none")), "gone");
+  writeFileSync(join(dir, "empty"), "");
+  assert.equal(lockHolder(join(dir, "empty")), "busy");
+  writeFileSync(join(dir, "half"), "\n");
+  assert.equal(lockHolder(join(dir, "half")), "busy");
+  // superfactory before stamps, after a back-out, reads either lock's holder
+  withLock(ws, "solo", () => {}, () => assert.equal(mainReads.pid(lock), process.pid));
+  assert.equal(holdBootLock(ws), null);
+  assert.equal(mainReads.pid(boot), process.pid);
+  rmSync(boot);
+
+  for (const [file, take] of [[lock, (h: typeof lockHolder) => withLock(ws, "solo", () => {}, () => true, h)],
+    [boot, (h: typeof lockHolder) => holdBootLock(ws, h) === null]] as const) {
+    for (const start of ["release", "mid-write"]) {
+      // B holds the lock, or A finds it empty, between C's create and C's write
+      writeFileSync(file, start === "release" ? `${process.pid}\n${JSON.stringify(processStart(process.pid))}\n` : "");
+      const seen: string[] = [];
+      let calls = 0;
+      const holder = (f: string) => {
+        calls++;
+        if (calls === 1) {
+          if (start === "release") {
+            rmSync(f); // B releases; A reads nothing
+            const h = lockHolder(f);
+            writeFileSync(f, c, { flag: "wx" }); // C takes it before A acts on that read
+            return h;
+          }
+          const h = lockHolder(f);
+          writeFileSync(f, c); // C's write lands
+          return h;
+        }
+        seen.push(readFileSync(f, "utf8"));
+        rmSync(f); // C releases
+        return lockHolder(f);
+      };
+      assert.equal(take(holder), true, `${file} ${start}`);
+      assert.deepEqual(seen, [c], `${file} ${start}: C's lock survived A's failed read`);
+      rmSync(file, { force: true });
+    }
+  }
+});
+
+test("a one-line pid file, from before stamps, is its pid's while that started before the file was written", () => {
+  const dir = tempWorkspace();
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = join(dir, "x.pid");
+  writeFileSync(f, `${process.pid}\n`);
+  assert.deepEqual(readPidFile(f), { pid: process.pid, ours: true });
+  utimesSync(f, new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000));
+  assert.deepEqual(readPidFile(f), { pid: process.pid, ours: false }, "a later process at the pid");
+});
+
+test("a stop kills the server a one-line pid file names, and never removes a file whose live pid is undecided", () => {
+  const dir = tempWorkspace();
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = join(dir, "x.pid");
+  const child = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+  after(() => {
+    try {
+      process.kill(child.pid!, "SIGKILL");
+    } catch {
+      // gone
+    }
+  });
+  writeFileSync(f, `${child.pid}\n{}\n`);
+  assert.throws(() => stopDetached(f, 1000), /names pid \d+, which is alive and cannot be told from a later process/);
+  assert.ok(existsSync(f) && alive(child.pid!), "the file and its server are left");
+  writeFileSync(f, `${child.pid}\n`);
+  utimesSync(f, new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000));
+  assert.equal(stopDetached(f, 1000), "nothing was running");
+  assert.ok(!existsSync(f) && alive(child.pid!), "a later process at the pid is not killed");
+  writeFileSync(f, `${child.pid}\n`);
+  assert.equal(stopDetached(f, 1000), `stopped ${child.pid} and its children`);
+  assert.ok(!existsSync(f));
+  assert.ok(!living(child.pid!), "gone, or a zombie for this process to reap");
 });

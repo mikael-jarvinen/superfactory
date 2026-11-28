@@ -8,7 +8,7 @@ import { readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
 import { claudeBin } from "../fleet.js";
 import { jobUnitPrefix } from "../scope.js";
-import { procStat, signalAll, startStamp } from "../stacks/process.js";
+import { processStart, procStat, sameStart, type StartStamp, signalAll } from "../stacks/process.js";
 
 const real = (p: string): string | null => {
   try {
@@ -100,7 +100,7 @@ export function cgroupProcsFile(cgroup: string, mountinfo: string): string | nul
 interface Leftover {
   pid: number;
   comm: string;
-  stamp: string | null;
+  stamp: StartStamp | null;
 }
 
 let noClaudeSaid = false;
@@ -213,7 +213,7 @@ function leftovers(label: string, pgid: number, live: Set<number>, log: (line: s
     const after = procStat(pid);
     if (!after) continue; // gone
     if (after.comm !== st.comm || (after.state !== "Z" && !argv.length) || underClaude(pid, c)) return { unsure: pid };
-    found.push({ pid, comm: st.comm, stamp: startStamp(pid) });
+    found.push({ pid, comm: st.comm, stamp: processStart(pid) });
   }
   return found;
 }
@@ -245,7 +245,7 @@ export function cleanUp(label: string, pgid: number, live: Set<number>, log: (li
   const same = (ps: Leftover[]) =>
     ps.filter((p) => {
       try {
-        return p.stamp !== null && startStamp(p.pid) === p.stamp;
+        return sameStart(p.stamp, processStart(p.pid));
       } catch {
         return false;
       }
