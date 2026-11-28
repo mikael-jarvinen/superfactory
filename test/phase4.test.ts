@@ -77,6 +77,10 @@ test("agy-guard and tripwire allow built-in internal tools and factory MCP", () 
   assert.equal(tripped({ kind: "other", asked: false, allowed: false, input: { name: "invoke_subagent", args: {} } }, "completed", false), null);
   assert.equal(tripped({ kind: "other", asked: false, allowed: false, input: { name: "update_steps", args: {} } }, "completed", false), null);
   assert.ok(tripped({ kind: "other", asked: false, allowed: false, input: { name: "mcp_github_merge", args: {} } }, "completed", false));
+  // unasked edit passes only when hookPass is true; unasked execute still trips even with hookPass
+  assert.equal(tripped({ kind: "edit", asked: false, allowed: false, input: { name: "write_file", args: { Path: "a.md", Content: "hi" } } }, "completed", false, undefined, false, true), null);
+  assert.ok(tripped({ kind: "edit", asked: false, allowed: false, input: { name: "write_file", args: { Path: "a.md", Content: "hi" } } }, "completed", false, undefined, false, false));
+  assert.ok(tripped({ kind: "execute", asked: false, allowed: false, input: { name: "run_command", args: { CommandLine: "ls" } } }, "completed", false, undefined, false, true));
   const call = claudeCall("mcp_factory_SendMessage", { to: "niilo", message: "hi" }, ["factory"]);
   assert.deepEqual(call, { tool_name: "mcp__factory__SendMessage", tool_input: { to: "niilo", message: "hi" } });
 
