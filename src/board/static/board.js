@@ -78,7 +78,7 @@ function team(groups){
   const rest = groups.filter(g => g.key !== 'lead' && !g.staff);
   const members = groups.flatMap(g => g.members);
   const topGroups = [...leadGroups.map(g => roster(g, 'lead-roster')), ...staff.map(g => roster(g))];
-  return `<section class="bsec team ${teamOpen ? '' : 'shut'}"><h2 class="togh"><button class="shead teamsum" aria-expanded="${teamOpen}" aria-controls="org"><span class="ttl">Team</span><span class="sum">${members.filter(p => p.alive).length} of ${members.length} running</span><span class="more">${teamOpen ? 'Hide' : 'Show'}</span></button></h2>
+  return `<section class="bsec team"><h2 class="togh"><button class="shead teamsum" aria-expanded="true" aria-controls="org"><span class="ttl">Team</span><span class="sum">${members.filter(p => p.alive).length} of ${members.length} running</span><span class="more">Hide</span></button></h2>
     <div class="org" id="org">${topGroups.length ? `<div class="team-top">${topGroups.join('')}</div>` : ''}
     ${rest.length ? `<div class="rosters">${rest.map(g => roster(g)).join('')}</div>` : ''}</div></section>`;
 }
@@ -117,23 +117,24 @@ function stackCard(st){
 }
 
 let stacksOpen = false;
+const stackAgeText = s => !s || !s.present || s.checked_s == null ? ''
+  : 'checked ' + (s.checked_s < 60 ? s.checked_s + 's ago' : mins(Math.floor(s.checked_s / 60)) + ' ago');
 
 function stacksPanel(s){
   if(!s.present) return '';
-  const head = (sum, bad, more) => `<div class="shead"><h2>Stacks</h2><span class="sum ${bad ? 'bad' : ''}">${sum}</span></div>
-    <h2 class="togh"><button class="stacksum" aria-expanded="${stacksOpen}"><span class="ttl">Stacks</span>
-      <span class="sum ${bad ? 'bad' : ''}">${sum}</span><span class="more">${more}</span></button></h2>`;
+  const head = (sum, bad, hasStacks) => `<div class="shead"><h2>Stacks</h2><span class="sum ${bad ? 'bad' : ''}">${sum}</span></div>
+    <h2 class="togh"><button class="stacksum" aria-expanded="false"${hasStacks ? ' data-has-stacks="1"' : ''}><span class="ttl">Stacks</span>
+      <span class="sum ${bad ? 'bad' : ''}">${sum}</span><span class="more"></span></button></h2>`;
   if(s.checked_s == null)
-    return `<aside class="side">${head('Checking…', false, '')}</aside>`;
+    return `<aside class="side">${head('Checking…', false, false)}</aside>`;
   const webStacks = s.stacks.filter(x => x.web !== false);
   const up = webStacks.filter(x => x.up === x.of).length, all = webStacks.length;
-  const ago = s.checked_s < 60 ? s.checked_s + 's ago' : mins(Math.floor(s.checked_s / 60)) + ' ago';
   const downs = s.stacks.filter(x => x.up < x.of).map(stackName);
-  const sum = `${up} of ${all} up${downs.length ? ' &middot; ' + downs.join(', ') + ' down' : ''} &middot; checked ${ago}`;
+  const sum = `${up} of ${all} up${downs.length ? ' &middot; ' + downs.join(', ') + ' down' : ''} &middot; <span data-stack-age></span>`;
   const kinds = [...new Set(s.stacks.map(x => x.stack))].map(k => s.stacks.filter(x => x.stack === k))
     .map(l => `<div class="kind ${l.some(x => x.up < x.of) ? 'hasdown' : ''}">${l.map(stackCard).join('')}</div>`).join('');
-  return `<aside class="side ${stacksOpen ? 'open' : ''} ${downs.length ? 'anydown' : ''}">
-    ${head(sum, downs.length, stacksOpen ? 'Hide' : downs.length ? 'Show all' : 'Show')}
+  return `<aside class="side ${downs.length ? 'anydown' : ''}">
+    ${head(sum, downs.length, true)}
     <div class="kinds">${kinds}</div></aside>`;
 }
 
@@ -199,17 +200,57 @@ function work(d){
       <p class="why">${esc(d.descriptions[col] || '')}</p>
       ${cards || '<div class="empty">No items</div>'}</div>`;
   }).join('');
-  const toggleBtn = emptyCols.length && emptyCols.length < d.columns.length
-    ? `<button type="button" class="toggle-pill" id="toggle-empty" aria-pressed="${hideEmpty}">${hideEmpty ? `Show ${emptyCols.length} empty` : `Hide empty (${emptyCols.length})`}</button>`
+  const hasEmptyToggle = emptyCols.length && emptyCols.length < d.columns.length;
+  const toggleBtn = hasEmptyToggle
+    ? `<button type="button" class="toggle-pill" id="toggle-empty" data-empty-count="${emptyCols.length}" aria-pressed="false">Hide empty (${emptyCols.length})</button>`
     : '';
-  const emptyStrip = hideEmpty && emptyCols.length && emptyCols.length < d.columns.length
-    ? `<div class="empty-strip"><span>Empty stages:</span>${emptyCols.map(c => `<span class="empty-tag">${esc(colLabel(c))}</span>`).join('')}</div>`
+  const emptyStrip = hasEmptyToggle
+    ? `<div class="empty-strip" hidden><span>Empty stages:</span>${emptyCols.map(c => `<span class="empty-tag">${esc(colLabel(c))}</span>`).join('')}</div>`
     : '';
   return `<section class="bsec"><div class="shead"><h2>Work</h2><span class="sum">${d.tickets.length} open</span>${toggleBtn ? `<div class="shead-actions">${toggleBtn}</div>` : ''}</div>
-    <div class="board ${hideEmpty && emptyCols.length < d.columns.length ? 'hide-empty' : ''}">${cols}</div>${emptyStrip}</section>`;
+    <div class="board">${cols}</div>${emptyStrip}</section>`;
 }
 
-let lastHtml = '';
+let lastHtml = '', lastStackAge = '';
+function syncBoardState(root){
+  const teamSec = root.querySelector('.team');
+  if(teamSec){
+    teamSec.classList.toggle('shut', !teamOpen);
+    const btn = teamSec.querySelector('.teamsum');
+    if(btn){
+      btn.setAttribute('aria-expanded', String(teamOpen));
+      const more = btn.querySelector('.more');
+      if(more) more.textContent = teamOpen ? 'Hide' : 'Show';
+    }
+  }
+  const side = root.querySelector('.side');
+  if(side){
+    side.classList.toggle('open', stacksOpen);
+    const btn = side.querySelector('.stacksum');
+    if(btn){
+      btn.setAttribute('aria-expanded', String(stacksOpen));
+      const more = btn.querySelector('.more');
+      if(more && btn.dataset.hasStacks === '1')
+        more.textContent = stacksOpen ? 'Hide' : side.classList.contains('anydown') ? 'Show all' : 'Show';
+    }
+    if(lastStackAge){
+      side.querySelectorAll('[data-stack-age]').forEach(el => {
+        if(el.textContent !== lastStackAge) el.textContent = lastStackAge;
+      });
+    }
+  }
+  const empBtn = root.querySelector('#toggle-empty');
+  const board = root.querySelector('.board');
+  const strip = root.querySelector('.empty-strip');
+  if(empBtn){
+    const n = empBtn.dataset.emptyCount;
+    empBtn.setAttribute('aria-pressed', String(hideEmpty));
+    empBtn.textContent = hideEmpty ? `Show ${n} empty` : `Hide empty (${n})`;
+    if(board) board.classList.toggle('hide-empty', hideEmpty);
+    if(strip) strip.hidden = !hideEmpty;
+  }
+}
+
 function render(d){
   human = d.human; avatars = d.avatars || {};
   trackerNav(d.tracker);
@@ -218,48 +259,43 @@ function render(d){
     const when = h.age_s == null ? 'never' : Math.floor(h.age_s / 60) + 'm ago';
     return `<span class="hb ${stale ? 'stale' : ''}"><i></i>${esc(h.name.replace(/\.heartbeat$/, ''))} &middot; ${when}</span>`;
   }).join('');
+  lastStackAge = stackAgeText(d.stacks);
   const side = stacksPanel(d.stacks);
   const html = `<div class="layout ${side ? 'stacked' : ''}">${side}<main>${waitingStrip(d)}${work(d)}${team(d.teams)}</main></div>${plumbing ? `<footer>${plumbing}</footer>` : ''}`;
-  // Skip DOM replacement when nothing changed so text selection and hover states stay intact.
+  // Skip DOM replacement when nothing changed so text selection, hover states, and flash highlights stay intact.
   const sel = getSelection();
   const root = document.getElementById('root');
-  if(html === lastHtml || (!sel.isCollapsed && root.contains(sel.anchorNode))) return;
-  const kept = document.querySelector('.side')?.scrollTop || 0;
-  root.innerHTML = html;
-  lastHtml = html;
-  const aside = document.querySelector('.side');
-  if(aside) aside.scrollTop = kept;
+  const selecting = !sel.isCollapsed && root.contains(sel.anchorNode);
+  if(html !== lastHtml && !selecting){
+    const kept = document.querySelector('.side')?.scrollTop || 0;
+    root.innerHTML = html;
+    lastHtml = html;
+    const aside = document.querySelector('.side');
+    if(aside) aside.scrollTop = kept;
+  }
+  if(!selecting) syncBoardState(root);
 }
 
 document.getElementById('root').addEventListener('click', e => {
+  const root = document.getElementById('root');
   const t = e.target.closest('.teamsum');
   if(t){
     teamOpen = !teamOpen;
     try { localStorage.setItem(TEAM_KEY, teamOpen ? '1' : '0'); } catch {}
-    t.closest('.team').classList.toggle('shut', !teamOpen);
-    t.setAttribute('aria-expanded', teamOpen);
-    t.querySelector('.more').textContent = teamOpen ? 'Hide' : 'Show';
-    lastHtml = '';
+    syncBoardState(root);
     return;
   }
   const b = e.target.closest('.stacksum');
   if(b){
     stacksOpen = !stacksOpen;
-    const side = b.closest('.side');
-    side.classList.toggle('open', stacksOpen);
-    b.setAttribute('aria-expanded', stacksOpen);
-    b.querySelector('.more').textContent = stacksOpen ? 'Hide' : side.classList.contains('anydown') ? 'Show all' : 'Show';
-    lastHtml = '';
+    syncBoardState(root);
     return;
   }
   const emp = e.target.closest('#toggle-empty');
   if(emp){
     hideEmpty = !hideEmpty;
     try { localStorage.setItem(EMPTY_KEY, hideEmpty ? '1' : '0'); } catch {}
-    const board = document.querySelector('.board');
-    if(board) board.classList.toggle('hide-empty', hideEmpty);
-    lastHtml = '';
-    tick();
+    syncBoardState(root);
     return;
   }
   const jump = e.target.closest('[data-jump]');

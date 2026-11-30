@@ -109,6 +109,7 @@ function startReply(id){
   replyTo = id;
   replyQuote = `> ${i.ticket ? i.ticket + ': ' : ''}${firstLine(cardText(i)).slice(0, 200)}\n\n`;
   t.value = replyQuote + draft;
+  autoGrow();
   const rt = document.getElementById('replyto'), rp = document.getElementById('replying');
   if(rt) rt.textContent = `Replying to ${i.ticket || (i.kinds || []).join('+')} — sending marks it handled`;
   if(rp) rp.hidden = false;
@@ -144,14 +145,14 @@ addEventListener('DOMContentLoaded', () => {
     });
   }
   const unreply = document.getElementById('unreply');
-  if(unreply) unreply.addEventListener('click', () => { t.value = unquote(); stopReply(); t.focus(); });
+  if(unreply) unreply.addEventListener('click', () => { t.value = unquote(); stopReply(); autoGrow(); t.focus(); });
 
   // Lightbox for image attachments
   const lb = document.getElementById('lightbox');
   const lbImg = document.getElementById('lightbox-img');
   const lbOpen = document.getElementById('lightbox-open');
   const lbClose = document.getElementById('lightbox-close');
-  const closeLb = () => { if(lb) lb.hidden = true; if(lbImg) lbImg.src = ''; };
+  const closeLb = () => { if(lb) lb.hidden = true; if(lbImg) lbImg.removeAttribute('src'); };
   if(lb && lbImg && lbOpen){
     document.getElementById('list').addEventListener('click', e => {
       const a = e.target.closest('a[data-lightbox]');
@@ -238,7 +239,10 @@ if(attachBtn && fileInput){
 const formEl = document.getElementById('f');
 if(formEl){
   formEl.addEventListener('dragover', e => { e.preventDefault(); formEl.classList.add('dragover'); });
-  formEl.addEventListener('dragleave', () => formEl.classList.remove('dragover'));
+  formEl.addEventListener('dragleave', e => {
+    if(e.relatedTarget && formEl.contains(e.relatedTarget)) return;
+    formEl.classList.remove('dragover');
+  });
   formEl.addEventListener('drop', e => {
     formEl.classList.remove('dragover');
     if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length){
@@ -256,7 +260,7 @@ async function send(){
     const r = await (await fetch('/api/messages', {method:'POST', headers:{'Content-Type':'application/json'},
                                                    body: JSON.stringify({text, images})})).json();
     if(r.ok){
-      t.value = replyTo && replyTo !== answered ? replyQuote : ''; clearPreview();
+      t.value = replyTo && replyTo !== answered ? replyQuote : ''; autoGrow(); clearPreview();
       if(replyTo === answered) stopReply();
       if(answered) await handled(answered, true); else await tick();
     } else { err.textContent = r.error || 'not sent'; }
@@ -266,7 +270,9 @@ async function send(){
 document.getElementById('f').addEventListener('submit', e => { e.preventDefault(); send(); });
 t.addEventListener('keydown', e => { if(e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); send(); } });
 function autoGrow(){
+  if(!t.value){ t.style.height = ''; return; }
   t.style.height = 'auto';
-  t.style.height = Math.min(t.scrollHeight, 220) + 'px';
+  if(t.scrollHeight) t.style.height = Math.min(t.scrollHeight, 220) + 'px';
 }
 t.addEventListener('input', autoGrow);
+autoGrow();

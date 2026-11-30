@@ -154,8 +154,8 @@ export function renderPagesIndex(ws: Workspace): string {
 </head>
 <body>
 <header>
-  <a class="brand" href="/"><span class="mark" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 12 12" fill="none"><rect x="1.5" y="1.5" width="4" height="4" rx="1" fill="currentColor"/><rect x="6.5" y="1.5" width="4" height="4" rx="1" fill="currentColor" opacity=".55"/><rect x="1.5" y="6.5" width="4" height="4" rx="1" fill="currentColor" opacity=".55"/><rect x="6.5" y="6.5" width="4" height="4" rx="1" fill="currentColor"/></svg></span>Superfactory</a>
-  <nav><a href="/">Board</a><a href="/messages">Messages</a><a href="/analytics">Analytics</a><a href="/github">GitHub</a><a class="on" href="/pages">Pages</a></nav>
+  <a class="brand" href="/"><span class="mark" aria-hidden="true"></span>Superfactory</a>
+  <nav></nav>
   <span class="pulse" id="pulse"><i></i><span id="at">${pages.length} published</span></span>
   <button class="theme" id="theme" type="button" title="Switch theme" aria-label="Switch theme"></button>
 </header>

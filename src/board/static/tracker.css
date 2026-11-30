@@ -361,12 +361,13 @@ body.ranking .row .grip:not(.fixed){cursor:progress}
   background:currentColor;
   flex-shrink:0;
 }
-.st-backlog{color:var(--faint);background:var(--raised);border-color:var(--line)}
-.st-todo{color:var(--you);background:var(--you-bg);border-color:var(--you-line)}
-.st-in-progress,.st-in-design{color:var(--cool);background:var(--cool-bg);border-color:var(--cool-line)}
-.st-in-review,.st-in-testing{color:var(--accent);background:var(--accent-bg);border-color:var(--accent-line)}
-.st-done{color:var(--ok);background:var(--ok-bg);border-color:var(--ok-line)}
-.st-cancelled{color:var(--mute);background:transparent;border-color:var(--line-soft);text-decoration:line-through}
+.st-backlog,.tracker-wrap select.st-backlog{color:var(--faint);background:var(--raised);border-color:var(--line)}
+.st-todo,.tracker-wrap select.st-todo{color:var(--you);background:var(--you-bg);border-color:var(--you-line)}
+.st-in-progress,.st-in-design,.tracker-wrap select.st-in-progress,.tracker-wrap select.st-in-design{color:var(--cool);background:var(--cool-bg);border-color:var(--cool-line)}
+.st-in-review,.st-in-testing,.tracker-wrap select.st-in-review,.tracker-wrap select.st-in-testing{color:var(--accent);background:var(--accent-bg);border-color:var(--accent-line)}
+.st-done,.tracker-wrap select.st-done{color:var(--ok);background:var(--ok-bg);border-color:var(--ok-line)}
+.st-cancelled,.tracker-wrap select.st-cancelled{color:var(--mute);background:transparent;border-color:var(--line-soft);text-decoration:line-through}
+.tracker-wrap select option{background:var(--panel);color:var(--ink)}
 
 /* Ticket Detail two-column workspace */
 .detail-grid{
@@ -399,6 +400,7 @@ body.ranking .row .grip:not(.fixed){cursor:progress}
 .side-card form.inline{display:grid;grid-template-columns:1fr;gap:7px;margin-top:6px}
 .side-card form.inline button{width:100%;justify-content:center}
 .side-card select{width:100%}
+.side-card select#state{font-weight:600}
 
 .tkhead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px}
 .tkhead .k{
@@ -409,13 +411,6 @@ body.ranking .row .grip:not(.fixed){cursor:progress}
   background:var(--raised);
   padding:2px 8px;
   border-radius:6px;
-}
-.tkhead select{
-  font-size:12.5px;
-  font-weight:600;
-  min-height:32px;
-  padding:4px 10px;
-  border-radius:999px;
 }
 .title-row{display:flex;align-items:flex-start;gap:10px}
 h1.title{
@@ -472,6 +467,30 @@ ul.rel li.none{padding:2px 0;text-align:left}
   background:var(--raised);
   padding:1px 6px;
   border-radius:4px;
+}
+.rel-confirm{
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  margin-left:auto;
+}
+.tracker-wrap button.rel-danger{
+  min-height:24px;
+  padding:0 8px;
+  font-size:11.5px;
+  color:var(--hot);
+  background:var(--hot-bg);
+  border-color:var(--hot-line);
+}
+.tracker-wrap button.rel-danger:hover:not(:disabled){
+  background:var(--hot);
+  border-color:var(--hot);
+  color:#fff;
+}
+.tracker-wrap button.rel-cancel{
+  min-height:24px;
+  padding:0 6px;
+  font-size:11.5px;
 }
 
 /* Ticket comments list */

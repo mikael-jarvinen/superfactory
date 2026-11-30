@@ -179,7 +179,7 @@ async function ticketView(key){
   if(!meta) meta = await api('/api/tickets');
   document.title = `${t.key} · ${t.title}`;
   const rel = t.relations.map(r => `<li><span class="rk">${esc(r.kind.replace(/_/g, ' '))}</span> ${goLink({key: r.to}, esc(r.to))}
-      <button class="x" data-unrelate="${esc(r.kind)}|${esc(r.to)}" title="Remove relation">&times;</button></li>`).join('');
+      <button type="button" class="x" data-unrelate="${esc(r.kind)}|${esc(r.to)}" title="Remove relation">&times;</button></li>`).join('');
   const links = t.links.map(l => `<li><a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.title || l.url)} &#8599;</a></li>`).join('');
   const comments = t.comments.map(c => `<div class="msg ${c.by === meta.human ? 'human' : ''}"><div class="who"><span class="name">${esc(c.by)}</span><span class="when">${esc(when(c.t))}</span></div><div class="body">${md(c.body)}</div></div>`).join('');
   document.getElementById('root').innerHTML = `
@@ -240,34 +240,75 @@ async function ticketView(key){
     for(const l of t.labels.filter(x => !want.includes(x))) await api('/api/tickets/' + t.key, {op: 'label', name: l, add: false}).catch(err => flash(err.message));
     ticketView(t.key);
   });
+  const renderTitle = () => {
+    const box = document.getElementById('titlebox');
+    box.innerHTML = `<h1 class="title" id="title" title="Click to rename">${esc(t.title)}</h1><button type="button" class="lnk" id="renamebtn">Rename</button>`;
+    document.getElementById('title').addEventListener('click', startRename);
+    document.getElementById('renamebtn').addEventListener('click', startRename);
+  };
   const startRename = () => {
+    if(document.getElementById('tf')) return;
     const box = document.getElementById('titlebox');
     box.innerHTML = `<form class="title-edit" id="tf" style="width:100%"><input id="tinput" required maxlength="300"><button class="primary">Save</button><button type="button" class="lnk" id="tcancel">Cancel</button></form>`;
     const inp = document.getElementById('tinput');
     inp.value = t.title;
     inp.focus();
     inp.select();
-    document.getElementById('tcancel').addEventListener('click', () => ticketView(t.key));
-    inp.addEventListener('keydown', e => { if(e.key === 'Escape') ticketView(t.key); });
-    document.getElementById('tf').addEventListener('submit', e => {
+    document.getElementById('tcancel').addEventListener('click', renderTitle);
+    inp.addEventListener('keydown', e => { if(e.key === 'Escape'){ e.preventDefault(); renderTitle(); } });
+    document.getElementById('tf').addEventListener('submit', async e => {
       e.preventDefault();
       const v = inp.value.trim();
-      if(v && v !== t.title) post({op: 'title', title: v}); else ticketView(t.key);
+      if(!v || v === t.title){ renderTitle(); return; }
+      const btn = e.target.querySelector('button.primary');
+      btn.disabled = true;
+      try {
+        const updated = (await api('/api/tickets/' + encodeURIComponent(t.key), {op: 'title', title: v})).ticket;
+        current = updated;
+        t.title = updated.title;
+        t.updated = updated.updated;
+        document.title = `${t.key} · ${t.title}`;
+        renderTitle();
+      } catch(err){ flash(err.message); btn.disabled = false; }
     });
   };
   document.getElementById('title').addEventListener('click', startRename);
   document.getElementById('renamebtn').addEventListener('click', startRename);
+  const renderBody = () => {
+    const box = document.getElementById('body');
+    box.innerHTML = t.body.trim() ? md(t.body) : '<p class="none" style="text-align:left;padding:8px 0">No description yet.</p>';
+  };
   document.getElementById('editbody').addEventListener('click', () => {
+    if(document.getElementById('bf')) return;
     const box = document.getElementById('body');
     box.innerHTML = `<form class="stack" id="bf"><textarea id="btext" rows="16"></textarea><div class="inline"><button class="primary">Save</button><button type="button" class="lnk" id="bcancel">Cancel</button></div></form>`;
     const ta = document.getElementById('btext'); ta.value = t.body; ta.focus();
-    document.getElementById('bcancel').addEventListener('click', () => ticketView(t.key));
+    document.getElementById('bcancel').addEventListener('click', renderBody);
     document.getElementById('bf').addEventListener('submit', e => { e.preventDefault(); post({op: 'body', body: ta.value}); });
   });
   document.getElementById('relf').addEventListener('submit', e => { e.preventDefault(); post({op: 'relate', kind: document.getElementById('rkind').value, to: document.getElementById('rto').value.trim()}); });
+  const closeRelConfirm = () => {
+    document.querySelectorAll('.rel-confirm').forEach(c => {
+      const li = c.closest('li');
+      c.remove();
+      const btn = li?.querySelector('[data-unrelate]');
+      if(btn) btn.hidden = false;
+    });
+  };
   document.querySelectorAll('[data-unrelate]').forEach(b => b.addEventListener('click', () => {
+    closeRelConfirm();
     const [kind, to] = b.dataset.unrelate.split('|');
-    post({op: 'relate', kind, to, remove: true});
+    b.hidden = true;
+    const wrap = document.createElement('span');
+    wrap.className = 'rel-confirm';
+    wrap.innerHTML = `<button type="button" class="rel-danger">Remove</button><button type="button" class="lnk rel-cancel">Cancel</button>`;
+    b.after(wrap);
+    const rm = wrap.querySelector('.rel-danger'), cancel = wrap.querySelector('.rel-cancel');
+    const revert = () => { wrap.remove(); b.hidden = false; b.focus(); };
+    cancel.addEventListener('click', revert);
+    wrap.addEventListener('keydown', e => { if(e.key === 'Escape'){ e.preventDefault(); revert(); } });
+    rm.addEventListener('click', () => { rm.disabled = true; post({op: 'relate', kind, to, remove: true}); });
+    rm.focus();
   }));
   document.getElementById('linkf').addEventListener('submit', e => { e.preventDefault(); post({op: 'link', url: document.getElementById('lurl').value.trim(), title: document.getElementById('ltitle').value}); });
   document.getElementById('cf').addEventListener('submit', e => {

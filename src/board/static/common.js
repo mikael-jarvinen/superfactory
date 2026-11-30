@@ -28,6 +28,11 @@ function paintThemeBtn(btn){
 // Apply stored theme before first paint so the page never flashes the wrong palette.
 try { const t = localStorage.getItem('sf-theme'); if(t) document.documentElement.dataset.theme = t; } catch {}
 
+function syncHead(){
+  const h = document.querySelector('header');
+  if(h) document.documentElement.style.setProperty('--head', h.offsetHeight + 'px');
+}
+
 addEventListener('DOMContentLoaded', () => {
   const btn = document.getElementById('theme');
   if(btn){
@@ -39,11 +44,6 @@ addEventListener('DOMContentLoaded', () => {
       paintThemeBtn(btn);
     });
   }
-  const syncHead = () => {
-    const h = document.querySelector('header');
-    if(h) document.documentElement.style.setProperty('--head', h.offsetHeight + 'px');
-  };
-  syncHead();
   addEventListener('resize', syncHead);
 });
 
@@ -119,25 +119,35 @@ function trackerNav(t){
   }
 }
 
-// Ensure core board links (Analytics, GitHub, Pages) are present and highlighted on every page.
+// Single source of truth for the brand mark and top-level board routes across all pages.
+const BRAND_MARK_SVG = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><rect x="1.5" y="1.5" width="4" height="4" rx="1" fill="currentColor"/><rect x="6.5" y="1.5" width="4" height="4" rx="1" fill="currentColor" opacity=".55"/><rect x="1.5" y="6.5" width="4" height="4" rx="1" fill="currentColor" opacity=".55"/><rect x="6.5" y="6.5" width="4" height="4" rx="1" fill="currentColor"/></svg>';
+const CORE_NAV = [
+  ['/', 'Board'],
+  ['/messages', 'Messages'],
+  ['/analytics', 'Analytics'],
+  ['/github', 'GitHub'],
+  ['/pages', 'Pages', p => p === '/pages' || p === '/pages/'],
+];
+
 addEventListener('DOMContentLoaded', () => {
+  const mark = document.querySelector('header .brand .mark');
+  if(mark && !mark.firstElementChild) mark.innerHTML = BRAND_MARK_SVG;
   const nav = document.querySelector('header nav');
   if(!nav) return;
   const here = location.pathname;
-  const ensure = (href, label, afterHref, matchFn) => {
+  let prev = null;
+  for(const [href, label, matchFn] of CORE_NAV){
     let a = nav.querySelector(`a[href="${href}"]`);
     if(!a){
       a = document.createElement('a');
       a.href = href;
       a.textContent = label;
-      const prev = afterHref ? nav.querySelector(`a[href="${afterHref}"]`) : null;
-      prev ? prev.after(a) : nav.appendChild(a);
+      prev ? prev.after(a) : nav.prepend(a);
     }
-    if(matchFn ? matchFn(here) : here === href) a.classList.add('on');
-  };
-  ensure('/analytics', 'Analytics', '/messages');
-  ensure('/github', 'GitHub', '/analytics');
-  ensure('/pages', 'Pages', '/github', p => p === '/pages' || p === '/pages/');
+    a.classList.toggle('on', matchFn ? matchFn(here) : here === href);
+    prev = a;
+  }
+  syncHead();
 });
 
 addEventListener('DOMContentLoaded', () => {

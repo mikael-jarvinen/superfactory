@@ -179,8 +179,13 @@ nav{
   align-items:center;
   gap:3px;
   margin-left:4px;
+  padding:4px 0;
   min-width:0;
+  overflow-x:auto;
+  scrollbar-width:none;
+  -webkit-overflow-scrolling:touch;
 }
+nav::-webkit-scrollbar{display:none}
 nav a{
   display:inline-flex;
   align-items:center;
@@ -192,6 +197,7 @@ nav a{
   border-radius:7px;
   border:1px solid transparent;
   white-space:nowrap;
+  flex-shrink:0;
   text-decoration:none;
   transition:background .14s ease,color .14s ease,border-color .14s ease;
 }
@@ -348,8 +354,8 @@ nav a .nav-dot{
 .boot i:nth-child(2){animation-delay:.18s}
 .boot i:nth-child(3){animation-delay:.36s}
 
-/* Mobile shell: brand + controls on row 1, horizontally scrollable pill nav on row 2 */
-@media (max-width:760px){
+/* Narrow desktop / tablet / mobile shell: brand + controls on row 1, scrollable pill nav on row 2 */
+@media (max-width:960px){
   header{
     padding:9px 14px 0;
     min-height:0;
@@ -358,22 +364,19 @@ nav a .nav-dot{
   }
   .brand{font-size:14px}
   .brand .mark{width:20px;height:20px}
-  .pulse{padding:3px 8px;font-size:11px;max-width:160px}
+  .pulse{padding:3px 8px;font-size:11px;max-width:200px}
   .theme{width:28px;height:28px}
   nav{
     order:3;
     flex:1 0 100%;
     gap:4px;
-    margin:8px -14px 0;
-    padding:0 14px 9px;
-    overflow-x:auto;
-    scrollbar-width:none;
-    -webkit-overflow-scrolling:touch;
+    margin:6px -14px 0;
+    padding:3px 14px 9px;
   }
-  nav::-webkit-scrollbar{display:none}
   nav a{padding:5px 10px;font-size:12.5px}
 }
 @media (max-width:460px){
+  .pulse{max-width:160px}
   .pulse:not(.stale) #at{display:none}
   .pulse:not(.stale){padding:6px;gap:0}
 }
