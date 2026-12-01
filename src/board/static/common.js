@@ -100,6 +100,23 @@ function setNavBadge(href, count){
   badge.textContent = String(count);
 }
 
+// Single source of truth for the brand mark and top-level board routes across all pages.
+// Keep the literal valid JSON: src/pages/store.ts parses it to server-render /pages.
+const BOARD_SHELL = /*BOARD_SHELL_START*/ {
+  "brandMarkSvg": "<svg width=\"12\" height=\"12\" viewBox=\"0 0 12 12\" fill=\"none\"><rect x=\"1.5\" y=\"1.5\" width=\"4\" height=\"4\" rx=\"1\" fill=\"currentColor\"/><rect x=\"6.5\" y=\"1.5\" width=\"4\" height=\"4\" rx=\"1\" fill=\"currentColor\" opacity=\".55\"/><rect x=\"1.5\" y=\"6.5\" width=\"4\" height=\"4\" rx=\"1\" fill=\"currentColor\" opacity=\".55\"/><rect x=\"6.5\" y=\"6.5\" width=\"4\" height=\"4\" rx=\"1\" fill=\"currentColor\"/></svg>",
+  "coreNav": [
+    ["/", "Board"],
+    ["/messages", "Messages"],
+    ["/analytics", "Analytics"],
+    ["/github", "GitHub"],
+    ["/pages", "Pages"]
+  ],
+  "trackerLink": ["/tickets", "Backlog"],
+  "wikiLink": ["/wiki", "Wiki"]
+} /*BOARD_SHELL_END*/;
+
+const normPath = p => p.length > 1 ? p.replace(/\/+$/, '') : p;
+
 // The local tracker's links in the header, when the workspace has one: the board passes its
 // snapshot's `tracker`, every other page asks once. A local tracker brings the backlog and its wiki;
 // a wiki beside another tracker, { wiki: true }, only the wiki. A workspace with neither answers
@@ -107,10 +124,10 @@ function setNavBadge(href, count){
 function trackerNav(t){
   const nav = document.querySelector('header nav');
   if(!nav || !t) return;
-  const here = location.pathname;
+  const here = normPath(location.pathname);
   const links = t.backlog !== undefined
-    ? [['/tickets', `Backlog`, t.backlog], ['/wiki', 'Wiki', null]]
-    : t.wiki ? [['/wiki', 'Wiki', null]] : [];
+    ? [[...BOARD_SHELL.trackerLink, t.backlog], [...BOARD_SHELL.wikiLink, null]]
+    : t.wiki ? [[...BOARD_SHELL.wikiLink, null]] : [];
   for(const [href, label, count] of links){
     let a = nav.querySelector(`a[href="${href}"]`);
     if(!a){ a = document.createElement('a'); a.href = href; nav.appendChild(a); }
@@ -119,24 +136,14 @@ function trackerNav(t){
   }
 }
 
-// Single source of truth for the brand mark and top-level board routes across all pages.
-const BRAND_MARK_SVG = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><rect x="1.5" y="1.5" width="4" height="4" rx="1" fill="currentColor"/><rect x="6.5" y="1.5" width="4" height="4" rx="1" fill="currentColor" opacity=".55"/><rect x="1.5" y="6.5" width="4" height="4" rx="1" fill="currentColor" opacity=".55"/><rect x="6.5" y="6.5" width="4" height="4" rx="1" fill="currentColor"/></svg>';
-const CORE_NAV = [
-  ['/', 'Board'],
-  ['/messages', 'Messages'],
-  ['/analytics', 'Analytics'],
-  ['/github', 'GitHub'],
-  ['/pages', 'Pages', p => p === '/pages' || p === '/pages/'],
-];
-
 addEventListener('DOMContentLoaded', () => {
   const mark = document.querySelector('header .brand .mark');
-  if(mark && !mark.firstElementChild) mark.innerHTML = BRAND_MARK_SVG;
+  if(mark && !mark.firstElementChild) mark.innerHTML = BOARD_SHELL.brandMarkSvg;
   const nav = document.querySelector('header nav');
   if(!nav) return;
-  const here = location.pathname;
+  const here = normPath(location.pathname);
   let prev = null;
-  for(const [href, label, matchFn] of CORE_NAV){
+  for(const [href, label] of BOARD_SHELL.coreNav){
     let a = nav.querySelector(`a[href="${href}"]`);
     if(!a){
       a = document.createElement('a');
@@ -144,7 +151,7 @@ addEventListener('DOMContentLoaded', () => {
       a.textContent = label;
       prev ? prev.after(a) : nav.prepend(a);
     }
-    a.classList.toggle('on', matchFn ? matchFn(here) : here === href);
+    a.classList.toggle('on', here === href);
     prev = a;
   }
   syncHead();

@@ -6,8 +6,9 @@ import vm from "node:vm";
 import { JSDOM } from "jsdom";
 import { serve } from "../src/board/server.js";
 import { publishPage, renderPagesIndex } from "../src/pages/store.js";
+import { create as createTicket } from "../src/tickets/store.js";
 import { openWorkspace } from "../src/workspace.js";
-import { tempWorkspace } from "./helpers.js";
+import { TOML, tempWorkspace, until } from "./helpers.js";
 
 const STATIC = new URL("../src/board/static/", import.meta.url);
 const readStatic = (name: string) => readFileSync(new URL(name, STATIC), "utf8");
@@ -113,6 +114,110 @@ test("/pages index renders unified shell, serves pages.css, escapes metadata, an
   assert.equal(dom.window.document.querySelector("header nav a.on")?.getAttribute("href"), "/pages");
 });
 
+test("/pages SSR extraNav and common.js trackerNav hydrate without duplicating /tickets or /wiki", async () => {
+  const noTracker = TOML.replace(/\[tracker\][\s\S]*?done = "Done"\n/, "");
+  const localToml = `${noTracker}
+[tracker]
+kind = "local"
+
+[[tracker.projects]]
+key = "APP"
+name = "App"
+`;
+  const wikiOnlyToml = `${TOML}
+[wiki]
+
+[[wiki.projects]]
+key = "DOCS"
+name = "Docs"
+`;
+
+  // Local tracker workspace: SSR includes /tickets and /wiki; common.js hydrates backlog count without duplicating links
+  const localDir = tempWorkspace(localToml);
+  after(() => rmSync(localDir, { recursive: true, force: true }));
+  process.env.CLAUDE_BIN = join(localDir, "bin", "claude");
+  const localWs = openWorkspace(localDir);
+  createTicket(localWs, { project: "APP", title: "Queued item", body: "", labels: [], state: "Backlog" }, { human: true, name: "Alex" });
+  const localBoard = await serve(localWs, { host: "127.0.0.1", port: 0, plan: null });
+  after(() => localBoard.close());
+
+  const localHtml = await (await fetch(`${localBoard.url}/pages`)).text();
+  const localDom = new JSDOM(localHtml.replace(/<script[^>]*><\/script>/g, ""), {
+    runScripts: "outside-only",
+    url: "http://board.test/pages",
+  });
+  windows.push(localDom);
+  const localDoc = localDom.window.document;
+  assert.deepEqual(
+    [...localDoc.querySelectorAll("header nav a")].map((a) => a.getAttribute("href")),
+    ["/", "/messages", "/analytics", "/github", "/pages", "/tickets", "/wiki"],
+    "local-tracker /pages SSR renders /tickets and /wiki",
+  );
+  assert.equal(localDoc.querySelector("header nav a.on")?.getAttribute("href"), "/pages");
+
+  Object.assign(localDom.window, {
+    matchMedia: () => ({ matches: false }),
+    fetch: (url: string, init?: RequestInit) => fetch(new URL(url, localBoard.url), init),
+  });
+  new vm.Script(readStatic("common.js"), { filename: "common.js" }).runInContext(localDom.getInternalVMContext());
+  await until(
+    "local-tracker /pages backlog count hydration",
+    () => localDoc.querySelector('header nav a[href="/tickets"] .nav-count')?.textContent === "1",
+    2000,
+  );
+  assert.deepEqual(
+    [...localDoc.querySelectorAll("header nav a")].map((a) => a.getAttribute("href")),
+    ["/", "/messages", "/analytics", "/github", "/pages", "/tickets", "/wiki"],
+    "common.js trackerNav does not duplicate SSR /tickets or /wiki",
+  );
+  assert.equal(localDoc.querySelector("header nav a.on")?.getAttribute("href"), "/pages");
+
+  // Wiki-only workspace (Jira + [wiki]): SSR includes /wiki without /tickets; trackerNav({ wiki: true }) keeps it deduplicated
+  const wikiDir = tempWorkspace(wikiOnlyToml);
+  after(() => rmSync(wikiDir, { recursive: true, force: true }));
+  process.env.CLAUDE_BIN = join(wikiDir, "bin", "claude");
+  const wikiWs = openWorkspace(wikiDir);
+  const wikiBoard = await serve(wikiWs, { host: "127.0.0.1", port: 0, plan: null });
+  after(() => wikiBoard.close());
+
+  const wikiHtml = await (await fetch(`${wikiBoard.url}/pages`)).text();
+  const wikiDom = new JSDOM(wikiHtml.replace(/<script[^>]*><\/script>/g, ""), {
+    runScripts: "outside-only",
+    url: "http://board.test/pages",
+  });
+  windows.push(wikiDom);
+  const wikiDoc = wikiDom.window.document;
+  assert.deepEqual(
+    [...wikiDoc.querySelectorAll("header nav a")].map((a) => a.getAttribute("href")),
+    ["/", "/messages", "/analytics", "/github", "/pages", "/wiki"],
+    "wiki-only /pages SSR renders /wiki without /tickets",
+  );
+  assert.equal(wikiDoc.querySelector("header nav a.on")?.getAttribute("href"), "/pages");
+
+  let wikiSummary: unknown = null;
+  let trackerNavRan = false;
+  Object.assign(wikiDom.window, {
+    matchMedia: () => ({ matches: false }),
+    fetch: (url: string, init?: RequestInit) => fetch(new URL(url, wikiBoard.url), init),
+  });
+  new vm.Script(readStatic("common.js"), { filename: "common.js" }).runInContext(wikiDom.getInternalVMContext());
+  const wikiWin = wikiDom.window as unknown as { trackerNav: (t: unknown) => void };
+  const origTrackerNav = wikiWin.trackerNav;
+  wikiWin.trackerNav = (t: unknown) => {
+    wikiSummary = t;
+    origTrackerNav(t);
+    trackerNavRan = true;
+  };
+  await until("wiki-only /pages trackerNav hydration", () => trackerNavRan, 2000);
+  assert.deepEqual(wikiSummary, { wiki: true });
+  assert.deepEqual(
+    [...wikiDoc.querySelectorAll("header nav a")].map((a) => a.getAttribute("href")),
+    ["/", "/messages", "/analytics", "/github", "/pages", "/wiki"],
+    "common.js trackerNav does not duplicate SSR /wiki on wiki-only workspace",
+  );
+  assert.equal(wikiDoc.querySelector("header nav a.on")?.getAttribute("href"), "/pages");
+});
+
 test("common.js persists theme toggle, renders theme icon, and updates nav badges", () => {
   const dom = new JSDOM(
     '<header><a class="brand" href="/"><span class="mark"></span>Superfactory</a><nav></nav><span id="pulse"><span id="at"></span></span><button id="theme"></button></header>',
@@ -193,11 +298,7 @@ test("board preserves DOM across stack age ticks and updates toggles synchronous
   });
   const ctx = dom.getInternalVMContext();
   for (const f of ["common.js", "board.js"]) new vm.Script(readStatic(f), { filename: f }).runInContext(ctx);
-  w.document.dispatchEvent(new w.Event("DOMContentLoaded", { bubbles: true }));
-  for (const end = Date.now() + 5000; !w.document.querySelector(".spotlight");) {
-    if (Date.now() > end) assert.fail("board did not render spotlight");
-    await new Promise((r) => setTimeout(r, 20));
-  }
+  await until("board spotlight", () => w.document.querySelector(".spotlight"), 5000);
   assert.match(w.document.querySelector(".spotlight")!.textContent!, /Waiting on Alex.*APP-1/);
   assert.equal(w.document.querySelector('a[href="/"] .nav-dot')?.textContent, "1");
   assert.equal(w.document.querySelector("[data-stack-age]")?.textContent, "checked 2s ago");
@@ -233,12 +334,14 @@ test("board preserves DOM across stack age ticks and updates toggles synchronous
   assert.equal(strip.hidden, false);
 });
 
-test("messages lightbox, autoGrow reset, and dragleave child filtering", async () => {
+test("messages lightbox, autoGrow reset, dragleave child filtering, and Mark handled offline recovery", async () => {
   const html = readStatic("messages.html").replace(/<script src[^>]*><\/script>/g, "");
   assert.ok(!html.includes('src=""'), "messages.html omits empty img src");
   const dom = new JSDOM(html, { runScripts: "outside-only", url: "http://board.test/messages" });
   windows.push(dom);
   const w = dom.window;
+  let offline = false;
+  let handledCalls = 0;
   const payload = {
     at: "12:00:00",
     human: "Alex",
@@ -251,8 +354,13 @@ test("messages lightbox, autoGrow reset, and dragleave child filtering", async (
   };
   Object.assign(w, {
     fetch: async (url: string, init?: { method?: string }) => {
+      if (offline) throw new Error("offline");
       if (url === "/api/messages" && init?.method === "POST") return { ok: true, status: 200, json: async () => ({ ok: true }) };
-      if (url === "/api/messages/handled") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (url === "/api/messages/handled") {
+        handledCalls++;
+        payload.queue = [];
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
       return { ok: true, status: 200, json: async () => payload };
     },
     matchMedia: () => ({ matches: false }),
@@ -263,11 +371,7 @@ test("messages lightbox, autoGrow reset, and dragleave child filtering", async (
   for (const f of ["common.js", "marked.umd.js", "purify.min.js", "markdown.js", "messages.js"]) {
     new vm.Script(readStatic(f), { filename: f }).runInContext(ctx);
   }
-  w.document.dispatchEvent(new w.Event("DOMContentLoaded", { bubbles: true }));
-  for (const end = Date.now() + 5000; !w.document.querySelector("a[data-lightbox]");) {
-    if (Date.now() > end) assert.fail("attachment never rendered");
-    await new Promise((r) => setTimeout(r, 20));
-  }
+  await until("attachment to render", () => w.document.querySelector("a[data-lightbox]"), 5000);
 
   // Lightbox opens and removes src attribute on close
   const lb = w.document.getElementById("lightbox")!;
@@ -293,10 +397,7 @@ test("messages lightbox, autoGrow reset, and dragleave child filtering", async (
   ta.dispatchEvent(new w.Event("input"));
   assert.equal(ta.style.height, "180px");
   w.document.getElementById("f")!.dispatchEvent(new w.Event("submit", { cancelable: true }));
-  for (const end = Date.now() + 2000; ta.value !== "";) {
-    if (Date.now() > end) assert.fail("send never cleared textarea");
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  await until("send to clear textarea", () => ta.value === "", 2000);
   assert.equal(ta.style.height, "", "Send resets textarea height");
 
   // dragleave into child element preserves .dragover; leaving form clears it
@@ -309,6 +410,21 @@ test("messages lightbox, autoGrow reset, and dragleave child filtering", async (
   const outerLeave = new w.MouseEvent("dragleave", { bubbles: true, relatedTarget: w.document.body });
   formEl.dispatchEvent(outerLeave);
   assert.ok(!formEl.classList.contains("dragover"), "dragleave outside form clears .dragover");
+
+  // Mark handled while board is unreachable leaves button connected, re-enables it via .finally(), and allows retry
+  const doneBtn = w.document.querySelector('[data-done="q1"]') as HTMLButtonElement;
+  offline = true;
+  doneBtn.click();
+  assert.equal(doneBtn.disabled, true, "Mark handled disables button while request is in flight");
+  await until("offline Mark handled error recovery", () => !doneBtn.disabled && w.document.getElementById("err")!.textContent !== "", 2000);
+  assert.equal(doneBtn.isConnected, true, "button remains connected when both handled() and tick() fail offline");
+  assert.match(w.document.getElementById("err")!.textContent!, /the board is not answering/);
+
+  offline = false;
+  doneBtn.click();
+  await until("retried Mark handled to clear queue card", () => !w.document.querySelector('[data-done="q1"]'), 2000);
+  assert.equal(handledCalls, 1);
+  assert.equal(w.document.getElementById("err")!.textContent, "");
 });
 
 test("tickets inline rename cancel preserves drafts and relation delete requires inline confirmation", async () => {
@@ -361,10 +477,7 @@ test("tickets inline rename cancel preserves drafts and relation delete requires
   for (const f of ["common.js", "marked.umd.js", "purify.min.js", "markdown.js", "tracker.js", "tickets.js"]) {
     new vm.Script(readStatic(f), { filename: f }).runInContext(ctx);
   }
-  for (const end = Date.now() + 5000; !w.document.getElementById("title");) {
-    if (Date.now() > end) assert.fail("ticket view never rendered");
-    await new Promise((r) => setTimeout(r, 20));
-  }
+  await until("ticket view to render", () => w.document.getElementById("title"), 5000);
 
   // Open description edit and enter comment draft
   w.document.getElementById("editbody")!.click();
@@ -395,18 +508,12 @@ test("tickets inline rename cancel preserves drafts and relation delete requires
   tinput.value = "Updated title";
   failNextPost = true;
   w.document.getElementById("tf")!.dispatchEvent(new w.Event("submit", { cancelable: true }));
-  for (const end = Date.now() + 2000; w.document.getElementById("err")!.textContent === "";) {
-    if (Date.now() > end) assert.fail("failed rename never flashed #err");
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  await until("failed rename to flash #err", () => w.document.getElementById("err")!.textContent !== "", 2000);
   assert.equal(w.document.getElementById("err")!.textContent, "temporarily unavailable");
   const saveTitleBtn = w.document.querySelector("#tf button.primary") as HTMLButtonElement;
   assert.equal(saveTitleBtn.disabled, false, "rename save button re-enabled after failure");
   w.document.getElementById("tf")!.dispatchEvent(new w.Event("submit", { cancelable: true }));
-  for (const end = Date.now() + 2000; w.document.getElementById("title")?.textContent !== "Updated title";) {
-    if (Date.now() > end) assert.fail("retried rename never succeeded");
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  await until("retried rename to succeed", () => w.document.getElementById("title")?.textContent === "Updated title", 2000);
   assert.equal(w.document.getElementById("err")!.textContent, "", "successful rename retry clears stale #err");
 
   // Clicking × on a relation reveals inline confirmation instead of deleting immediately
@@ -425,16 +532,10 @@ test("tickets inline rename cancel preserves drafts and relation delete requires
   const rmBtn = w.document.querySelector(".rel-danger") as HTMLButtonElement;
   failNextPost = true;
   rmBtn.click();
-  for (const end = Date.now() + 2000; w.document.getElementById("err")!.textContent === "";) {
-    if (Date.now() > end) assert.fail("failed relation removal never flashed #err");
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  await until("failed relation removal to flash #err", () => w.document.getElementById("err")!.textContent !== "", 2000);
   assert.equal(rmBtn.disabled, false, "Remove button re-enabled after failed delete");
   rmBtn.click();
-  for (const end = Date.now() + 2000; posts.length < 2;) {
-    if (Date.now() > end) assert.fail("retried relation removal never posted");
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  await until("retried relation removal to post", () => posts.length >= 2, 2000);
   assert.deepEqual(posts[1], { op: "relate", kind: "blocks", to: "APP-2", remove: true });
 });
 

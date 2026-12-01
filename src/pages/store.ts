@@ -3,7 +3,9 @@
 // weekly briefs and design boards without depending on claude.ai artifacts.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { enabled as trackerEnabled } from "../tickets/store.js";
 import { FactoryError, now } from "../util.js";
+import { enabled as wikiEnabled } from "../wiki/store.js";
 import type { Workspace } from "../workspace.js";
 
 export const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,79}$/;
@@ -119,14 +121,32 @@ export function readPageFile(ws: Workspace, slug: string, file = "index.html"): 
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
-const BRAND_MARK_SVG =
-  '<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><rect x="1.5" y="1.5" width="4" height="4" rx="1" fill="currentColor"/><rect x="6.5" y="1.5" width="4" height="4" rx="1" fill="currentColor" opacity=".55"/><rect x="1.5" y="6.5" width="4" height="4" rx="1" fill="currentColor" opacity=".55"/><rect x="6.5" y="6.5" width="4" height="4" rx="1" fill="currentColor"/></svg>';
+interface BoardShell {
+  brandMarkSvg: string;
+  coreNav: [string, string][];
+  trackerLink: [string, string];
+  wikiLink: [string, string];
+}
+
+function loadBoardShell(): BoardShell {
+  const src = readFileSync(new URL("../board/static/common.js", import.meta.url), "utf8");
+  const m = src.match(/\/\*BOARD_SHELL_START\*\/([\s\S]*?)\/\*BOARD_SHELL_END\*\//);
+  if (!m?.[1]) throw new Error("common.js is missing BOARD_SHELL markers");
+  return JSON.parse(m[1]) as BoardShell;
+}
+
+const BOARD_SHELL = loadBoardShell();
 
 export function renderPagesIndex(ws: Workspace): string {
   const pages = listPages(ws);
-  const extraNav =
-    (ws.config.tracker.kind === "local" ? `<a href="/tickets">Backlog</a>` : "") +
-    (ws.config.wiki !== null ? `<a href="/wiki">Wiki</a>` : "");
+  const navLinks: [string, string][] = [
+    ...BOARD_SHELL.coreNav,
+    ...(trackerEnabled(ws) ? [BOARD_SHELL.trackerLink] : []),
+    ...(wikiEnabled(ws) ? [BOARD_SHELL.wikiLink] : []),
+  ];
+  const navHtml = navLinks
+    .map(([href, label]) => `<a${href === "/pages" ? ' class="on"' : ""} href="${esc(href)}">${esc(label)}</a>`)
+    .join("");
   const cards = pages.map((p) => {
     const assetCount = p.files.filter((f) => f !== "index.html").length;
     const updated = p.updatedAt.slice(0, 16).replace("T", " ");
@@ -160,8 +180,8 @@ export function renderPagesIndex(ws: Workspace): string {
 </head>
 <body>
 <header>
-  <a class="brand" href="/"><span class="mark" aria-hidden="true">${BRAND_MARK_SVG}</span>Superfactory</a>
-  <nav><a href="/">Board</a><a href="/messages">Messages</a><a href="/analytics">Analytics</a><a href="/github">GitHub</a><a class="on" href="/pages">Pages</a>${extraNav}</nav>
+  <a class="brand" href="/"><span class="mark" aria-hidden="true">${BOARD_SHELL.brandMarkSvg}</span>Superfactory</a>
+  <nav>${navHtml}</nav>
   <span class="pulse" id="pulse"><i></i><span id="at">${pages.length} published</span></span>
   <button class="theme" id="theme" type="button" title="Switch theme" aria-label="Switch theme"></button>
 </header>
