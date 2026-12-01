@@ -1,19 +1,19 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>tickets &middot; superfactory</title>
+<title>Tickets &middot; Superfactory</title>
 <link rel="stylesheet" href="/static/base.css">
 <link rel="stylesheet" href="/static/messages.css">
 <link rel="stylesheet" href="/static/tracker.css">
 <script src="/static/common.js"></script>
 </head><body>
 <header>
-  <span class="brand"><span class="mark">&#9632;</span> superfactory</span>
-  <nav><a href="/">board</a><a href="/messages">messages</a></nav>
+  <a class="brand" href="/"><span class="mark" aria-hidden="true"></span>Superfactory</a>
+  <nav></nav>
   <span class="pulse" id="pulse"><i></i><span id="at">connecting</span></span>
-  <button class="theme" id="theme" title="light or dark">theme</button>
+  <button class="theme" id="theme" type="button" title="Switch theme" aria-label="Switch theme"></button>
 </header>
-<div class="wrap" id="root"><div class="boot">reading the tickets <i></i><i></i><i></i></div></div>
+<div class="wrap tracker-wrap" id="root"><div class="boot">Reading tickets <i></i><i></i><i></i></div></div>
 <script src="/static/marked.umd.js"></script>
 <script src="/static/purify.min.js"></script>
 <script src="/static/markdown.js"></script>

@@ -3,7 +3,9 @@
 // weekly briefs and design boards without depending on claude.ai artifacts.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { enabled as trackerEnabled } from "../tickets/store.js";
 import { FactoryError, now } from "../util.js";
+import { enabled as wikiEnabled } from "../wiki/store.js";
 import type { Workspace } from "../workspace.js";
 
 export const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,79}$/;
@@ -119,36 +121,98 @@ export function readPageFile(ws: Workspace, slug: string, file = "index.html"): 
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
+interface BoardShell {
+  brandMarkSvg: string;
+  coreNav: [string, string][];
+  trackerLink: [string, string];
+  wikiLink: [string, string];
+}
+
+function loadBoardShell(): BoardShell {
+  const src = readFileSync(new URL("../board/static/common.js", import.meta.url), "utf8");
+  const m = src.match(/\/\*BOARD_SHELL_START\*\/([\s\S]*?)\/\*BOARD_SHELL_END\*\//);
+  if (!m?.[1]) throw new Error("common.js is missing BOARD_SHELL markers");
+  return JSON.parse(m[1]) as BoardShell;
+}
+
+const BOARD_SHELL = loadBoardShell();
+
 export function renderPagesIndex(ws: Workspace): string {
   const pages = listPages(ws);
-  const rows = pages.length
-    ? pages.map((p) =>
-      `<li><a href="/pages/${encodeURIComponent(p.slug)}">${esc(p.title)}</a>` +
-      `<span class="meta">${p.author ? `${esc(p.author)} · ` : ""}${esc(p.updatedAt.slice(0, 16).replace("T", " "))}</span></li>`
-    ).join("\n")
-    : `<li class="empty">No pages published yet.</li>`;
+  const navLinks: [string, string][] = [
+    ...BOARD_SHELL.coreNav,
+    ...(trackerEnabled(ws) ? [BOARD_SHELL.trackerLink] : []),
+    ...(wikiEnabled(ws) ? [BOARD_SHELL.wikiLink] : []),
+  ];
+  const navHtml = navLinks
+    .map(([href, label]) => `<a${href === "/pages" ? ' class="on"' : ""} href="${esc(href)}">${esc(label)}</a>`)
+    .join("");
+  const cards = pages.map((p) => {
+    const assetCount = p.files.filter((f) => f !== "index.html").length;
+    const updated = p.updatedAt.slice(0, 16).replace("T", " ");
+    const search = `${p.title} ${p.slug} ${p.author ?? ""}`.toLowerCase();
+    return `<a class="page-card" href="/pages/${encodeURIComponent(p.slug)}" data-search="${esc(search)}">
+      <div class="page-top">
+        ${p.author ? `<span class="page-badge">${esc(p.author)}</span>` : `<span class="page-badge">Page</span>`}
+        ${assetCount ? `<span class="page-assets">${assetCount} asset${assetCount === 1 ? "" : "s"}</span>` : ""}
+        <span class="page-arrow" aria-hidden="true">&#8599;</span>
+      </div>
+      <div class="page-title">${esc(p.title)}</div>
+      <div class="page-foot">
+        <span class="page-slug">/pages/${esc(p.slug)}</span>
+        <span class="page-date">${esc(updated)}</span>
+      </div>
+    </a>`;
+  }).join("\n");
+  const body = pages.length
+    ? `<div class="pages-grid" id="pages-grid">${cards}</div>
+       <div class="pages-empty" id="pages-nomatch" hidden><strong>No matching pages</strong>Try a different search term.</div>`
+    : `<div class="pages-empty"><strong>No pages published yet</strong>Publish design canvases, slidesets, or weekly briefs with <code>factory page publish</code>.</div>`;
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Published Pages</title>
-<style>
-  body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px; margin: 2rem auto; padding: 0 1rem; color: #1f2328; background: #fff; }
-  h1 { font-size: 1.4rem; margin-bottom: 1rem; }
-  nav { margin-bottom: 1.5rem; font-size: 0.9rem; }
-  nav a { color: #0969da; text-decoration: none; margin-right: 1rem; }
-  ul { list-style: none; padding: 0; }
-  li { display: flex; justify-content: space-between; align-items: baseline; padding: 0.65rem 0; border-bottom: 1px solid #e5e7eb; gap: 1rem; }
-  li a { color: #0969da; text-decoration: none; font-weight: 500; }
-  li a:hover { text-decoration: underline; }
-  .meta, .empty { color: #656d76; font-size: 0.85rem; }
-</style>
+<title>Pages &middot; Superfactory</title>
+<link rel="stylesheet" href="/static/base.css">
+<link rel="stylesheet" href="/static/pages.css">
+<script src="/static/common.js"></script>
 </head>
 <body>
-<nav><a href="/">Board</a><a href="/messages">Messages</a><a href="/analytics">Analytics</a><a href="/pages">Pages</a></nav>
-<h1>Published Pages</h1>
-<ul>${rows}</ul>
+<header>
+  <a class="brand" href="/"><span class="mark" aria-hidden="true">${BOARD_SHELL.brandMarkSvg}</span>Superfactory</a>
+  <nav>${navHtml}</nav>
+  <span class="pulse" id="pulse"><i></i><span id="at">${pages.length} published</span></span>
+  <button class="theme" id="theme" type="button" title="Switch theme" aria-label="Switch theme"></button>
+</header>
+<main class="pages-wrap">
+  <div class="pages-head">
+    <div>
+      <h1>Published Pages <span class="pages-count">${pages.length}</span></h1>
+      <p class="pages-sub">Design canvases, slidesets, weekly briefs, and published reports.</p>
+    </div>
+    ${pages.length ? `<input class="pages-search" id="page-filter" type="search" placeholder="Filter pages…" aria-label="Filter pages">` : ""}
+  </div>
+  ${body}
+</main>
+<script>
+(() => {
+  const input = document.getElementById('page-filter');
+  const grid = document.getElementById('pages-grid');
+  const empty = document.getElementById('pages-nomatch');
+  if(!input || !grid) return;
+  input.addEventListener('input', () => {
+    const q = input.value.trim().toLowerCase();
+    let shown = 0;
+    for(const card of grid.children){
+      const match = !q || (card.dataset.search || '').includes(q);
+      card.hidden = !match;
+      if(match) shown++;
+    }
+    if(empty) empty.hidden = shown > 0;
+  });
+})();
+</script>
 </body>
 </html>`;
 }

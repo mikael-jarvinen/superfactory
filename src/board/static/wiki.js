@@ -1,12 +1,41 @@
-// The wiki: every page by project, one page rendered, and an editor that saves only
-// over the text it opened. Views: ?page=RPE/product-vision, &edit=1; ?new=1&project=RPE.
-const slug = t => t.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80).replace(/-+$/, '') || 'page';
+// The wiki: persistent sidebar navigation, comfortable editorial reading view, and conflict-safe editor.
+// Views: ?page=RPE/product-vision, &edit=1; ?new=1&project=RPE.
+const slug = t => t.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80).replace(/-+$/, '') || 'page';
 const DRAFT = ref => 'sf-wiki-draft:' + ref;
 const draft = {
   get(ref){ try { return JSON.parse(localStorage.getItem(DRAFT(ref))); } catch { return null; } },
   set(ref, v){ try { localStorage.setItem(DRAFT(ref), JSON.stringify(v)); } catch {} },
   drop(ref){ try { localStorage.removeItem(DRAFT(ref)); } catch {} },
 };
+
+let wikiIndex = null;
+async function loadIndex(fresh){
+  if(!wikiIndex || fresh) wikiIndex = await api('/api/wiki');
+  return wikiIndex;
+}
+
+function sidebarHtml(idx, activeRef){
+  if(!idx || !idx.projects.length) return '';
+  return `<aside class="wiki-nav" aria-label="Wiki pages">${idx.projects.map(pr => {
+    const pages = idx.pages.filter(x => x.project === pr.key);
+    const items = pages.map(x => {
+      const ref = pr.key + '/' + x.path;
+      const depth = x.path.split('/').length - 1;
+      const on = activeRef === ref ? ' on' : '';
+      return `<a class="wiki-item${on}" style="--depth:${depth}" href="?page=${esc(ref)}" data-go="page=${esc(ref)}">${esc(x.title)}</a>`;
+    }).join('') || `<span class="wiki-item" style="color:var(--mute);cursor:default">No pages yet</span>`;
+    return `<div class="wiki-nav-group">
+      <div class="wiki-nav-head"><span>${esc(pr.key)} &middot; ${esc(pr.name)}</span>${goLink({new: 1, project: pr.key}, '+ New', 'wiki-nav-add')}</div>
+      <div class="wiki-tree">${items}</div></div>`;
+  }).join('')}</aside>`;
+}
+
+function withSidebar(idx, activeRef, mainHtml){
+  const nav = sidebarHtml(idx, activeRef);
+  return `<div class="wiki-shell">${nav}<div class="wiki-main">
+    <details class="wiki-drawer"><summary>Browse wiki pages</summary>${nav}</details>
+    ${mainHtml}</div></div>`;
+}
 
 async function route(){
   const p = q();
@@ -16,57 +45,87 @@ async function route(){
     if(p.get('page')) return await pageView(p.get('page'));
     return await listView();
   } catch(e){
-    document.getElementById('root').innerHTML = `<div class="err">${esc(e.message)}</div><p>${goLink({}, '&larr; all pages')}</p>`;
+    document.getElementById('root').innerHTML = `<div class="panel-card"><div class="err">${esc(e.message)}</div><p>${goLink({}, '&larr; All pages', 'back-link')}</p></div>`;
   }
 }
 
 async function listView(){
-  const d = await api('/api/wiki');
-  document.title = 'wiki · superfactory';
-  document.getElementById('root').innerHTML = `<div class="bar"><h1>wiki</h1></div>` + d.projects.map(pr => {
+  const d = await loadIndex(true);
+  document.title = 'Wiki · Superfactory';
+  const sections = d.projects.map(pr => {
     const pages = d.pages.filter(x => x.project === pr.key);
-    return `<section><div class="sh"><h2>${esc(pr.key)} &middot; ${esc(pr.name)}</h2>${goLink({new: 1, project: pr.key}, '+ new page', 'btn')}</div>
+    return `<section class="wiki-proj-section"><div class="sh"><h2>${esc(pr.key)} &middot; ${esc(pr.name)} <span class="n">${pages.length}</span></h2>${goLink({new: 1, project: pr.key}, '+ New page', 'btn primary')}</div>
       <div class="rows">${pages.map(x => {
         const depth = x.path.split('/').length - 1;
         return `<a class="row page" style="--depth:${depth}" href="?page=${esc(pr.key + '/' + x.path)}" data-go="page=${esc(pr.key + '/' + x.path)}">
           <span class="ti">${esc(x.title)}</span><span class="meta"><span class="ago">${ago(x.updated)}</span></span></a>`;
-      }).join('') || '<p class="none">no pages yet</p>'}</div></section>`;
+      }).join('') || '<p class="none">No pages yet.</p>'}</div></section>`;
   }).join('');
+  document.getElementById('root').innerHTML = withSidebar(d, null, `<div class="bar"><h1>Wiki</h1></div>${sections}`);
 }
 
 async function pageView(ref){
-  const pg = await api('/api/wiki/' + ref.split('/').map(encodeURIComponent).join('/'));
-  document.title = pg.title + ' · wiki';
-  const hist = pg.history.slice().reverse().map(h => `<li>${esc(when(h.t))} &middot; ${esc(h.by)} <span class="sha">${esc(h.sha)}</span></li>`).join('');
-  document.getElementById('root').innerHTML = `
-    <p>${goLink({}, '&larr; wiki')}</p>
-    <div class="sh"><h1>${esc(pg.title)}</h1><span>${goLink({page: ref, edit: 1}, 'edit', 'btn')}</span></div>
-    <p class="foot">${esc(pg.project)}/${esc(pg.path)} &middot; updated ${esc(when(pg.updated))} &middot; ${goLink({new: 1, project: pg.project, parent: pg.path}, '+ child page')}</p>
-    <div class="body md page-body">${md(pg.body)}</div>
-    ${hist ? `<details class="hist"><summary>history (${pg.history.length})</summary><ul>${hist}</ul></details>` : ''}`;
+  const [idx, pg] = await Promise.all([loadIndex(false), api('/api/wiki/' + ref.split('/').map(encodeURIComponent).join('/'))]);
+  document.title = pg.title + ' · Wiki';
+  const hist = pg.history.slice().reverse().map(h => `<li><span>${esc(when(h.t))}</span> &middot; <b>${esc(h.by)}</b> <span class="sha">${esc(h.sha)}</span></li>`).join('');
+  const main = `
+    ${goLink({}, '&larr; All pages', 'back-link')}
+    <article class="wiki-article">
+      <div class="sh">
+        <h1>${esc(pg.title)}</h1>
+        <div class="wiki-actions">
+          ${goLink({new: 1, project: pg.project, parent: pg.path}, '+ Child page', 'btn')}
+          ${goLink({page: ref, edit: 1}, 'Edit', 'btn primary')}
+        </div>
+      </div>
+      <div class="wiki-meta">
+        <span class="wiki-path">${esc(pg.project)}/${esc(pg.path)}</span>
+        <span>Updated ${esc(when(pg.updated))}</span>
+      </div>
+      <div class="body md page-body">${md(pg.body)}</div>
+      ${hist ? `<details class="hist"><summary>Revision history (${pg.history.length})</summary><ul>${hist}</ul></details>` : ''}
+    </article>`;
+  document.getElementById('root').innerHTML = withSidebar(idx, ref, main);
 }
 
 async function editView(ref, project, parent){
-  let pg = null;
-  if(ref) pg = await api('/api/wiki/' + ref.split('/').map(encodeURIComponent).join('/'));
+  const [idx, pg] = await Promise.all([
+    loadIndex(false),
+    ref ? api('/api/wiki/' + ref.split('/').map(encodeURIComponent).join('/')) : Promise.resolve(null),
+  ]);
   const key = ref || `new:${project}/${parent || ''}`;
   const saved = draft.get(key);
   const useDraft = saved && (!pg || saved.base === pg.sha);
-  document.getElementById('root').innerHTML = `
-    <p>${ref ? goLink({page: ref}, '&larr; ' + esc(pg.title)) : goLink({}, '&larr; wiki')}</p>
-    <form class="stack edit" id="f">
-      <input id="title" placeholder="title" required maxlength="300">
-      ${ref ? '' : `<p class="foot">saved as <span id="path"></span></p>`}
-      <textarea id="body" rows="24" placeholder="markdown"></textarea>
-      <div class="err" id="err"></div>
-      <div id="theirs"></div>
-      <div class="inline"><button id="save">save</button><button type="button" class="lnk" id="preview">preview</button>${ref ? goLink({page: ref}, 'cancel', 'lnk') : ''}</div>
-      <div class="body md" id="pv" hidden></div>
-    </form>`;
+  document.title = (pg ? `Edit ${pg.title}` : 'New page') + ' · Wiki';
+  const main = `
+    ${ref ? goLink({page: ref}, '&larr; ' + esc(pg.title), 'back-link') : goLink({}, '&larr; All pages', 'back-link')}
+    <div class="panel-card">
+      <h1>${ref ? 'Edit page' : 'New page'}</h1>
+      <form class="stack edit" id="f">
+        <div class="field">
+          <label for="title">Title</label>
+          <input id="title" placeholder="Page title" required maxlength="300">
+        </div>
+        ${ref ? '' : `<p class="foot">Saved as <span class="wiki-path" id="path"></span></p>`}
+        <div class="field">
+          <label for="body">Content (Markdown)</label>
+          <textarea id="body" rows="22" placeholder="Write in Markdown…"></textarea>
+        </div>
+        <div class="err" id="err"></div>
+        <div id="theirs"></div>
+        <div class="inline">
+          <button id="save" class="primary">Save page</button>
+          <button type="button" id="preview">Preview</button>
+          ${ref ? goLink({page: ref}, 'Cancel', 'lnk') : goLink({}, 'Cancel', 'lnk')}
+        </div>
+        <div class="body md" id="pv" hidden></div>
+      </form>
+    </div>`;
+  document.getElementById('root').innerHTML = withSidebar(idx, ref, main);
   const title = document.getElementById('title'), body = document.getElementById('body');
   title.value = useDraft ? saved.title : pg ? pg.title : '';
   body.value = useDraft ? saved.body : pg ? pg.body : '';
-  if(useDraft) flash('restored your unsaved draft');
+  if(useDraft) flash('Restored your unsaved draft');
   let base = pg ? pg.sha : null;
   const pathOf = () => (parent ? parent + '/' : '') + slug(title.value);
   const showPath = () => { const s = document.getElementById('path'); if(s) s.textContent = `${project}/${pathOf()}`; };
@@ -84,16 +143,17 @@ async function editView(ref, project, parent){
     try {
       await api('/api/wiki/' + target.split('/').map(encodeURIComponent).join('/'), {title: title.value, body: body.value, base});
       draft.drop(key);
+      wikiIndex = null;
       go({page: target}, true);
     } catch(err){
       b.disabled = false;
       if(err.status === 409 && err.data.current){
         const cur = err.data.current;
-        flash(ref ? 'someone saved this page since you opened it. Your text is still here; theirs is below. Save again to put yours over theirs.'
-          : 'a page with that path already exists; change the title.');
+        flash(ref ? 'Someone saved this page since you opened it. Your text is still here; theirs is below. Save again to put yours over theirs.'
+          : 'A page with that path already exists; change the title.');
         if(ref){
           base = cur.sha; keep();
-          document.getElementById('theirs').innerHTML = `<details open class="hist"><summary>their version</summary><pre class="theirs">${esc(cur.body)}</pre></details>`;
+          document.getElementById('theirs').innerHTML = `<details open class="hist"><summary>Their version</summary><pre class="theirs">${esc(cur.body)}</pre></details>`;
         }
       } else flash(err.message);
     }
