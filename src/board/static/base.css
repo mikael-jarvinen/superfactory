@@ -131,6 +131,7 @@ a{color:var(--cool);text-decoration:none;transition:color .14s ease}
 a:hover{text-decoration:underline}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
 button,input,select,textarea{font:inherit;color:inherit}
+[hidden]{display:none !important}
 
 /* Unified top navigation shell */
 header{

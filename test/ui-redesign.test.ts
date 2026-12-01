@@ -95,6 +95,12 @@ test("/pages index renders unified shell, serves pages.css, escapes metadata, an
     url: "http://board.test/pages",
   });
   windows.push(dom);
+  // Before common.js runs, SSR HTML already renders the brand mark SVG and full navigation shell
+  assert.ok(dom.window.document.querySelector("header .brand .mark svg"), "/pages SSR renders brand mark SVG without JS");
+  const ssrHrefs = [...dom.window.document.querySelectorAll("header nav a")].map((a) => a.getAttribute("href"));
+  assert.deepEqual(ssrHrefs, ["/", "/messages", "/analytics", "/github", "/pages"], "/pages SSR renders core nav without JS");
+  assert.equal(dom.window.document.querySelector("header nav a.on")?.getAttribute("href"), "/pages");
+
   Object.assign(dom.window, {
     matchMedia: () => ({ matches: false }),
     fetch: async () => ({ ok: false, status: 404, json: async () => null }),
@@ -102,7 +108,8 @@ test("/pages index renders unified shell, serves pages.css, escapes metadata, an
   new vm.Script(readStatic("common.js"), { filename: "common.js" }).runInContext(dom.getInternalVMContext());
   dom.window.document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
   const hrefs = [...dom.window.document.querySelectorAll("header nav a")].map((a) => a.getAttribute("href"));
-  assert.deepEqual(hrefs, ["/", "/messages", "/analytics", "/github", "/pages"]);
+  assert.deepEqual(hrefs, ["/", "/messages", "/analytics", "/github", "/pages"], "common.js does not duplicate SSR nav links");
+  assert.equal(dom.window.document.querySelectorAll("header .brand .mark svg").length, 1, "common.js does not duplicate SSR brand SVG");
   assert.equal(dom.window.document.querySelector("header nav a.on")?.getAttribute("href"), "/pages");
 });
 
@@ -310,6 +317,7 @@ test("tickets inline rename cancel preserves drafts and relation delete requires
   windows.push(dom);
   const w = dom.window;
   const posts: unknown[] = [];
+  let failNextPost = false;
   const ticket = {
     key: "APP-1",
     project: "APP",
@@ -334,6 +342,10 @@ test("tickets inline rename cancel preserves drafts and relation delete requires
   Object.assign(w, {
     fetch: async (url: string, init?: { method?: string; body?: string }) => {
       if (init?.method === "POST") {
+        if (failNextPost) {
+          failNextPost = false;
+          return { ok: false, status: 503, json: async () => ({ error: "temporarily unavailable" }) };
+        }
         const body = JSON.parse(init.body || "{}");
         posts.push(body);
         if (body.op === "title") ticket.title = body.title;
@@ -377,32 +389,63 @@ test("tickets inline rename cancel preserves drafts and relation delete requires
   w.document.getElementById("bcancel")!.click();
   assert.equal((w.document.getElementById("ctext") as HTMLTextAreaElement).value, "unsaved comment draft");
 
+  // Inline rename error recovery: failed save flashes #err; subsequent successful retry clears #err
+  w.document.getElementById("renamebtn")!.click();
+  const tinput = w.document.getElementById("tinput") as HTMLInputElement;
+  tinput.value = "Updated title";
+  failNextPost = true;
+  w.document.getElementById("tf")!.dispatchEvent(new w.Event("submit", { cancelable: true }));
+  for (const end = Date.now() + 2000; w.document.getElementById("err")!.textContent === "";) {
+    if (Date.now() > end) assert.fail("failed rename never flashed #err");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(w.document.getElementById("err")!.textContent, "temporarily unavailable");
+  const saveTitleBtn = w.document.querySelector("#tf button.primary") as HTMLButtonElement;
+  assert.equal(saveTitleBtn.disabled, false, "rename save button re-enabled after failure");
+  w.document.getElementById("tf")!.dispatchEvent(new w.Event("submit", { cancelable: true }));
+  for (const end = Date.now() + 2000; w.document.getElementById("title")?.textContent !== "Updated title";) {
+    if (Date.now() > end) assert.fail("retried rename never succeeded");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(w.document.getElementById("err")!.textContent, "", "successful rename retry clears stale #err");
+
   // Clicking × on a relation reveals inline confirmation instead of deleting immediately
   const unrelBtn = w.document.querySelector("[data-unrelate]") as HTMLButtonElement;
   unrelBtn.click();
-  assert.equal(posts.length, 0, "first click does not immediately delete relation");
+  assert.equal(unrelBtn.hidden, true, "× button marked hidden during confirmation");
+  assert.equal(posts.length, 1, "first click does not immediately delete relation");
   const cancelBtn = w.document.querySelector(".rel-cancel") as HTMLButtonElement;
   assert.ok(cancelBtn, "inline cancel button rendered");
   cancelBtn.click();
-  assert.equal(posts.length, 0, "cancelling relation removal posts nothing");
+  assert.equal(posts.length, 1, "cancelling relation removal posts nothing");
   assert.equal(unrelBtn.hidden, false, "× button restored on cancel");
 
+  // Failed relation delete re-enables Remove so user can retry without cancelling
   unrelBtn.click();
-  (w.document.querySelector(".rel-danger") as HTMLButtonElement).click();
-  for (const end = Date.now() + 2000; posts.length === 0;) {
-    if (Date.now() > end) assert.fail("confirmed relation removal never posted");
+  const rmBtn = w.document.querySelector(".rel-danger") as HTMLButtonElement;
+  failNextPost = true;
+  rmBtn.click();
+  for (const end = Date.now() + 2000; w.document.getElementById("err")!.textContent === "";) {
+    if (Date.now() > end) assert.fail("failed relation removal never flashed #err");
     await new Promise((r) => setTimeout(r, 10));
   }
-  assert.deepEqual(posts[0], { op: "relate", kind: "blocks", to: "APP-2", remove: true });
+  assert.equal(rmBtn.disabled, false, "Remove button re-enabled after failed delete");
+  rmBtn.click();
+  for (const end = Date.now() + 2000; posts.length < 2;) {
+    if (Date.now() > end) assert.fail("retried relation removal never posted");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.deepEqual(posts[1], { op: "relate", kind: "blocks", to: "APP-2", remove: true });
 });
 
-test("CSS specificity keeps status colors on #state and header nav scrolls cleanly above 760px", () => {
+test("CSS specificity keeps status colors on #state, [hidden] wins over button flex, and header nav scrolls cleanly", () => {
   const trackerCss = readStatic("tracker.css");
   assert.match(trackerCss, /\.tracker-wrap select\.st-in-progress/, "#state select matches .st-* specificity");
   assert.match(trackerCss, /\.tracker-wrap select\.st-done/, "#state done matches .st-* specificity");
   assert.ok(!trackerCss.includes(".tkhead select"), "dead .tkhead select rule removed");
 
   const baseCss = readStatic("base.css");
+  assert.match(baseCss, /\[hidden\]\{display:none !important\}/, "base.css forces [hidden] to override component display rules");
   const navBlock = baseCss.match(/\nnav\{[^}]+\}/)?.[0] ?? "";
   assert.match(navBlock, /overflow-x:auto/, "desktop nav enables horizontal scroll to avoid colliding with .pulse/.theme");
 });

@@ -133,7 +133,7 @@ addEventListener('DOMContentLoaded', () => {
     qlist.addEventListener('click', e => {
       const b = e.target.closest('[data-done],[data-reply],[data-go]');
       if(!b) return;
-      if(b.dataset.done){ b.disabled = true; handled(b.dataset.done); }
+      if(b.dataset.done){ b.disabled = true; handled(b.dataset.done).finally(() => { if(b.isConnected) b.disabled = false; }); }
       else if(b.dataset.reply) startReply(b.dataset.reply);
       else if(b.dataset.go){
         const m = document.getElementById('q-' + b.dataset.go);

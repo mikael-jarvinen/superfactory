@@ -189,12 +189,9 @@ async function ticketView(key){
       <div class="detail-main">
         <div class="panel-card">
           <div class="tkhead"><span class="k">${esc(t.key)}</span>${badge(t.state)}</div>
-          <div id="titlebox" class="title-row">
-            <h1 class="title" id="title" title="Click to rename">${esc(t.title)}</h1>
-            <button type="button" class="lnk" id="renamebtn">Rename</button>
-          </div>
+          <div id="titlebox" class="title-row"></div>
           <div class="sh" style="margin-top:18px"><h2>Description</h2><button type="button" class="lnk" id="editbody">Edit</button></div>
-          <div class="body md" id="body">${t.body.trim() ? md(t.body) : '<p class="none" style="text-align:left;padding:8px 0">No description yet.</p>'}</div>
+          <div class="body md" id="body"></div>
         </div>
         <div class="panel-card">
           <div class="sh"><h2>Comments <span class="n">${t.comments.length}</span></h2></div>
@@ -229,8 +226,8 @@ async function ticketView(key){
       </aside>
     </div>`;
   const post = async body => {
-    try { current = (await api('/api/tickets/' + encodeURIComponent(t.key), body)).ticket; await ticketView(t.key); }
-    catch(e){ flash(e.message); }
+    try { current = (await api('/api/tickets/' + encodeURIComponent(t.key), body)).ticket; await ticketView(t.key); return true; }
+    catch(e){ flash(e.message); return false; }
   };
   document.getElementById('state').addEventListener('change', e => post({op: 'move', to: e.target.value}));
   document.querySelectorAll('.lbl-pick input').forEach(i => i.addEventListener('change', () => post({op: 'label', name: i.value, add: i.checked})));
@@ -268,16 +265,17 @@ async function ticketView(key){
         t.title = updated.title;
         t.updated = updated.updated;
         document.title = `${t.key} · ${t.title}`;
+        flash('');
         renderTitle();
       } catch(err){ flash(err.message); btn.disabled = false; }
     });
   };
-  document.getElementById('title').addEventListener('click', startRename);
-  document.getElementById('renamebtn').addEventListener('click', startRename);
+  renderTitle();
   const renderBody = () => {
     const box = document.getElementById('body');
     box.innerHTML = t.body.trim() ? md(t.body) : '<p class="none" style="text-align:left;padding:8px 0">No description yet.</p>';
   };
+  renderBody();
   document.getElementById('editbody').addEventListener('click', () => {
     if(document.getElementById('bf')) return;
     const box = document.getElementById('body');
@@ -307,7 +305,10 @@ async function ticketView(key){
     const revert = () => { wrap.remove(); b.hidden = false; b.focus(); };
     cancel.addEventListener('click', revert);
     wrap.addEventListener('keydown', e => { if(e.key === 'Escape'){ e.preventDefault(); revert(); } });
-    rm.addEventListener('click', () => { rm.disabled = true; post({op: 'relate', kind, to, remove: true}); });
+    rm.addEventListener('click', async () => {
+      rm.disabled = true;
+      if(!(await post({op: 'relate', kind, to, remove: true})) && rm.isConnected) rm.disabled = false;
+    });
     rm.focus();
   }));
   document.getElementById('linkf').addEventListener('submit', e => { e.preventDefault(); post({op: 'link', url: document.getElementById('lurl').value.trim(), title: document.getElementById('ltitle').value}); });
