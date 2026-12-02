@@ -480,6 +480,38 @@ function send(res: ServerResponse, code: number, body: string | Buffer, type: st
 
 const json = (res: ServerResponse, code: number, v: unknown) => send(res, code, JSON.stringify(v), "application/json; charset=utf-8");
 
+// What an attachment may be shown as on the board's own origin. Anything else, an .html or .svg a
+// session sent among them, is served as a download, so it can never run as a page of the board.
+const INLINE: Record<string, string> = {
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
+  ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".pdf": "application/pdf",
+};
+
+// An attachment, whole or the byte range asked for: Safari plays a video only from range requests.
+function sendAttachment(req: IncomingMessage, res: ServerResponse, data: Buffer, ext: string): void {
+  const type = INLINE[ext];
+  const head: Record<string, string | number> = {
+    "Content-Type": type ?? "application/octet-stream", "Cache-Control": "no-store", "Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff",
+    ...(type ? {} : { "Content-Disposition": "attachment" }),
+  };
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
+  if (m && (m[1] || m[2])) {
+    const size = data.length;
+    const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
+    const end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+    if (start >= size || start > end) {
+      res.writeHead(416, { "Content-Range": `bytes */${size}` });
+      res.end();
+      return;
+    }
+    res.writeHead(206, { ...head, "Content-Range": `bytes ${start}-${end}/${size}`, "Content-Length": end - start + 1 });
+    res.end(data.subarray(start, end + 1));
+    return;
+  }
+  res.writeHead(200, { ...head, "Content-Length": data.length });
+  res.end(data);
+}
+
 // A posted message reaches the lead as the human's own instruction, so a page on another site open
 // in the same browser must not be able to post one. Requiring application/json makes the request
 // non-simple, which forces a preflight the board never answers with CORS headers, so the browser
@@ -716,15 +748,18 @@ export function serve(ws: Workspace, opts: ServeOptions = {}): Promise<Board> {
       return;
     }
     if (path.startsWith("/attachments/")) {
-      // A pasted screenshot, stored beside the message log. The name was minted server-side, so a
-      // request for anything but a plain file name in that one directory is refused.
+      // A pasted screenshot or a file the lead sent, stored beside the message log. The name was
+      // minted server-side, so a request for anything but a plain file name in that one directory is
+      // refused.
       const file = path.slice("/attachments/".length);
       if (!/^[A-Za-z0-9._-]+$/.test(file) || file.includes("..")) return send(res, 404, "not found", "text/plain; charset=utf-8");
+      let data: Buffer;
       try {
-        return send(res, 200, readFileSync(join(attachmentsDir(ws), file)), TYPES[extname(file)] ?? "application/octet-stream");
+        data = readFileSync(join(attachmentsDir(ws), file));
       } catch {
         return send(res, 404, "not found", "text/plain; charset=utf-8");
       }
+      return sendAttachment(req, res, data, extname(file).toLowerCase());
     }
     if (path.startsWith("/avatars/")) {
       // Only a plain avatar file name in that one directory. Cached for an hour, because the board

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { readRecent } from "../src/messages.js";
@@ -41,6 +41,36 @@ test("say --via telegram marks a copy of a Telegram text, and only that row carr
   const bad = factory(ws, ["say", "x", "--via", "sms"]);
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /--via: invalid choice: 'sms'/);
+});
+
+test("say --file copies each file into the attachments dir and records it on the row; a missing one posts nothing", () => {
+  const ws = tempWorkspace();
+  after(() => rmSync(ws, { recursive: true, force: true }));
+  const log = join(ws, "state", "messages.jsonl");
+  const dir = join(ws, "state", "attachments");
+  const src = join(ws, "to-send");
+  mkdirSync(src);
+  writeFileSync(join(src, "Shot 1.PNG"), "png-bytes");
+  writeFileSync(join(src, "notes.md"), "# notes\n");
+
+  const r = factory(ws, ["say", "look at these", "--file", join(src, "Shot 1.PNG"), "--file", join(src, "notes.md")]);
+  assert.equal(r.status, 0, r.stderr);
+  const row = JSON.parse(readFileSync(log, "utf8").trimEnd());
+  assert.deepEqual(row.files.map((f: { name: string; size: number }) => [f.name, f.size]), [["Shot 1.PNG", 9], ["notes.md", 8]]);
+  // Stored under a minted name that keeps a plain, lower-case extension, never the sent name.
+  assert.match(row.files[0].file, /^f-[0-9a-f]{12}\.png$/);
+  assert.match(row.files[1].file, /^f-[0-9a-f]{12}\.md$/);
+  assert.deepEqual(row.files.map((f: { file: string }) => readFileSync(join(dir, f.file), "utf8")), ["png-bytes", "# notes\n"]);
+
+  assert.equal(factory(ws, ["say", "no files"]).status, 0);
+  assert.ok(!("files" in JSON.parse(readFileSync(log, "utf8").trimEnd().split("\n").at(-1) as string)), "a row without files keeps its old shape");
+
+  const missing = factory(ws, ["say", "broken", "--file", join(src, "notes.md"), "--file", join(src, "gone.pdf")]);
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /gone\.pdf'?: no such file/);
+  assert.equal(readFileSync(log, "utf8").trimEnd().split("\n").length, 2, "nothing posted");
+  assert.equal(readdirSync(dir).length, 2, "nothing copied");
+  assert.notEqual(factory(ws, ["say", "a dir", "--file", src]).status, 0);
 });
 
 test("the log rotates past a megabyte, and messages reads only the tail", () => {

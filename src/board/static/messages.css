@@ -572,6 +572,27 @@ form.composer button#b:disabled{opacity:.5;cursor:default}
   cursor:zoom-in;
 }
 
+/* Files the lead sent: a video plays in place, any other file is a download link with its size. */
+.video{margin-top:10px}
+.video video{display:block;max-width:100%;max-height:420px;border-radius:10px;border:1px solid var(--line);background:#000}
+.files{display:flex;flex-direction:column;align-items:flex-start;gap:6px;margin-top:10px}
+.file{
+  display:inline-flex;
+  align-items:baseline;
+  gap:10px;
+  max-width:100%;
+  padding:6px 11px;
+  border:1px solid var(--line);
+  border-radius:8px;
+  background:var(--sunken);
+  color:inherit;
+  text-decoration:none;
+}
+.file:hover{border-color:var(--accent)}
+.file .fname{font-weight:600;overflow-wrap:anywhere}
+.file .fname::before{content:"\2193\00a0";color:var(--accent)}
+.file .fsize{color:var(--mute);font-size:12.5px;white-space:nowrap}
+
 .none{color:var(--mute);font-size:13.5px;padding:24px 0;text-align:center}
 .msg.flash{animation:msgflash 1.6s ease-out}
 @keyframes msgflash{0%{box-shadow:0 0 0 3px var(--you);border-color:var(--you)}100%{box-shadow:var(--shadow)}}

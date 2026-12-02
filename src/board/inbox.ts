@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { HUMAN_KIND, isHuman, type Message, rowImages } from "../messages.js";
+import { attachmentsDir, HUMAN_KIND, isHuman, type Message, rowImages } from "../messages.js";
 import { tryLock } from "../tickets/lock.js";
 import type { Workspace } from "../workspace.js";
 import { chars, FactoryError, now, pyDumps, sleep } from "../util.js";
@@ -38,8 +38,8 @@ export function postMessage(ws: Workspace, text: unknown, images: string[] = [])
   return { ok: true, error: null };
 }
 
-// Pasted screenshots are written here, beside the message log, and served at /attachments/<name>.
-export const attachmentsDir = (ws: Workspace): string => join(ws.stateDir, "attachments");
+// Pasted screenshots go to the same attachments dir as the files the lead sends.
+export { attachmentsDir };
 
 const IMAGE_EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;

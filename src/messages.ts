@@ -1,4 +1,6 @@
-import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { appendFileSync, closeSync, copyFileSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { basename, extname, join } from "node:path";
 import { lead } from "./fleet.js";
 import { notify } from "./notify.js";
 import { validKey } from "./state.js";
@@ -33,16 +35,68 @@ export interface Message {
   // under the attachments dir. Rows written before a message could carry several hold one `image`.
   images?: string[];
   image?: string | null;
+  // Files the lead sent with `say --file`, in the order given.
+  files?: Attached[];
+}
+
+// A file sent with a message: `file` is the name it is stored under in the attachments dir, minted
+// here and never taken from the sender; `name` is the sent file's own name, shown on the page and
+// offered as the download's name; `size` is in bytes.
+export interface Attached {
+  file: string;
+  name: string;
+  size: number;
 }
 
 export const rowImages = (row: Message): string[] => row.images ?? (row.image ? [row.image] : []);
+
+// Pasted screenshots and sent files are stored here, beside the message log, and served at
+// /attachments/<name>.
+export const attachmentsDir = (ws: Workspace): string => join(ws.stateDir, "attachments");
+
+export const MAX_FILES = 10;
+const MAX_FILE_BYTES = 100 * 1024 * 1024;
+
+// Copies the files into the attachments dir and returns what the row records. Every file is checked
+// before any is copied, so a missing or oversized file attaches nothing, and a copy that fails takes
+// the ones already copied with it.
+export function attachFiles(ws: Workspace, paths: string[]): Attached[] {
+  if (paths.length > MAX_FILES) die(`${paths.length} files, over the ${MAX_FILES} a message takes`);
+  const found = paths.map((p) => {
+    let st;
+    try {
+      st = statSync(p);
+    } catch {
+      return die(`--file ${pyRepr(p)}: no such file`);
+    }
+    if (!st.isFile()) die(`--file ${pyRepr(p)}: not a file`);
+    if (st.size > MAX_FILE_BYTES) die(`--file ${pyRepr(p)}: ${st.size} bytes, over the ${MAX_FILE_BYTES} a file may be`);
+    return { path: p, size: st.size };
+  });
+  const dir = attachmentsDir(ws);
+  mkdirSync(dir, { recursive: true });
+  const done: Attached[] = [];
+  try {
+    for (const f of found) {
+      // The stored name keeps a plain extension, so the board serves it with the right type.
+      const ext = extname(f.path).toLowerCase();
+      const file = `f-${randomBytes(6).toString("hex")}${/^\.[a-z0-9]{1,8}$/.test(ext) ? ext : ""}`;
+      copyFileSync(f.path, join(dir, file));
+      done.push({ file, name: basename(f.path), size: f.size });
+    }
+  } catch (e) {
+    for (const d of done) unlinkSync(join(dir, d.file));
+    return die(`--file: could not copy: ${(e as Error).message}`);
+  }
+  return done;
+}
 
 export function isHuman(ws: Workspace, kind: string | undefined): boolean {
   return kind === HUMAN_KIND || (kind !== undefined && kind === ws.config.human.legacyMessageKind);
 }
 
 // Appends a row to the message log, which the page shows.
-export function post(ws: Workspace, r: { text: string; kind: Kind | SystemKind; ticket?: string | null; link?: string | null; via?: Via }) {
+export function post(ws: Workspace, r: { text: string; kind: Kind | SystemKind; ticket?: string | null; link?: string | null; via?: Via; files?: Attached[] }) {
   mkdirSync(ws.stateDir, { recursive: true });
   // The log only grows and nothing else trims it, so it is rolled here. The page reads the tail
   // either way, and .1 keeps the older half recoverable.
@@ -51,17 +105,21 @@ export function post(ws: Workspace, r: { text: string; kind: Kind | SystemKind; 
   } catch {
     // no log yet
   }
-  // `via` only on the rows that have one, so every other row keeps its shape.
-  const row = { t: now(), text: r.text, ticket: r.ticket ?? null, kind: r.kind, link: r.link ?? null, ...(r.via ? { via: r.via } : {}) };
+  // `via` and `files` only on the rows that have them, so every other row keeps its shape.
+  const row = {
+    t: now(), text: r.text, ticket: r.ticket ?? null, kind: r.kind, link: r.link ?? null,
+    ...(r.via ? { via: r.via } : {}), ...(r.files?.length ? { files: r.files } : {}),
+  };
   appendFileSync(ws.messages, pyDumps(row) + "\n");
   return row;
 }
 
-export function say(ws: Workspace, words: string[], opts: { ticket?: string; link?: string; kind?: Kind; via?: Via }, out = console.log): void {
+export function say(ws: Workspace, words: string[], opts: { ticket?: string; link?: string; kind?: Kind; via?: Via; files?: string[] }, out = console.log): void {
   const text = words.join(" ").trim();
   if (!text) die("nothing to say");
   if (opts.ticket && !validKey(ws, opts.ticket)) die(`${pyRepr(opts.ticket)} is neither a ticket key nor a local key`);
-  const row = post(ws, { text, ticket: opts.ticket, kind: opts.kind ?? "note", link: opts.link, via: opts.via });
+  const files = opts.files?.length ? attachFiles(ws, opts.files) : [];
+  const row = post(ws, { text, ticket: opts.ticket, kind: opts.kind ?? "note", link: opts.link, via: opts.via, files });
   const head = splitlines(text)[0] ?? "";
   notify("superfactory", row.ticket ?? row.kind, chars(head).slice(0, 160).join(""));
   const { host, port } = ws.config.board;
