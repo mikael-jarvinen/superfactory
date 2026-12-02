@@ -90,7 +90,7 @@ async function ticketsPost(ws: Workspace, rest: string, b: Record<string, unknow
       tk = T.load(ws, key);
       break;
     case "body":
-      tk = T.rewrite(ws, key, str(b.body, "body"), human);
+      tk = T.rewrite(ws, key, str(b.body, "body"), human.name, { allowEmpty: true });
       break;
     case "title":
       tk = T.retitle(ws, key, str(b.title, "title"), human.name);

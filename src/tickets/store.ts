@@ -333,8 +333,7 @@ export async function move(ws: Workspace, key: string, to: TicketState, actor: A
   return withLock(lockOf(ws, key), () => (spendsOk({ op: "move", to, ...ok }) ? withLock(okLockOf(ws), write) : write()));
 }
 
-// Labels, comments, relations, links and titles are any agent's; a description is appended to by
-// an agent and replaced only by the human (rewrite, below).
+// Labels, comments, relations, links, titles and descriptions are any agent's.
 
 export function label(ws: Workspace, key: string, op: "add" | "rm", name: string, by: string): { changed: boolean; ticket: Ticket } {
   return withLock(lockOf(ws, key), () => labelLocked(ws, key, op, name, by));
@@ -355,18 +354,17 @@ export function retitle(ws: Workspace, key: string, title: string, by: string): 
   return load(ws, key);
 }
 
-// Appends to the description: an agent's addition never replaces what the human wrote.
+// Appends to the description so default edits never overwrite what is already there.
 export function describe(ws: Workspace, key: string, text: string, by: string): Ticket {
   load(ws, key);
   append(ws, key, { t: now(), by, op: "describe", append: checkText("the addition", text.trim(), MAX_BODY) });
   return load(ws, key);
 }
 
-// Replaces the description. Only the board offers it, to the human, whose words they are.
-export function rewrite(ws: Workspace, key: string, body: string, actor: Actor): Ticket {
-  if (!actor.human) throw new FactoryError(`REFUSED: only ${ws.config.human.name} replaces a description; an agent appends with describe.`);
+// Replaces the description. The board may clear it to empty; CLI callers pass non-empty text.
+export function rewrite(ws: Workspace, key: string, body: string, by: string, opts: { allowEmpty?: boolean } = {}): Ticket {
   load(ws, key);
-  append(ws, key, { t: now(), by: actor.name, op: "body", body: checkText("the description", body, MAX_BODY, true) });
+  append(ws, key, { t: now(), by, op: "body", body: checkText("the description", body, MAX_BODY, opts.allowEmpty ?? false) });
   return load(ws, key);
 }
 
