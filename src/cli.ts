@@ -136,13 +136,15 @@ usage: factory [--workspace <dir>] <command> [options]
   drop <LOCAL-key>... [--note N] [--force]
                                   delete a LOCAL record; tracker tickets are never droppable
   say "<text>" [--ticket K] [--link URL] [--kind ${KINDS.join("|")}] [--via ${VIAS.join("|")}]
-        [--answers ID[,ID...]]
+        [--answers ID[,ID...]] [--file PATH]...
                                   post to the message page and ring the machine. --via telegram
                                   marks a copy of a text the human already got on Telegram
                                   (SF_NOTIFY=0 mutes it, SF_NOTIFY_SOUND names the sound).
                                   --answers marks those queue items handled once it is posted;
-                                  an id not in the queue refuses before anything is posted
-  queue                           what waits on the human, one card per question, oldest first:
+                                  an id not in the queue refuses before anything is posted.
+                                  --file attaches a file, up to 10: an image or video shows on
+                                  the page, any other file as a download; a missing file posts nothing
+  queue                         what waits on the human, one card per question, oldest first:
                                   its ids, when, ticket and kinds, then its first full sentence
   handled <id>... [--ticket K]    mark queue cards handled, as the page's button does: any one id
                                   clears its whole card; --ticket clears every open one on K. An
@@ -895,7 +897,7 @@ function cmdDrop(ws: Workspace, argv: string[]) {
 
 function cmdSay(ws: Workspace, argv: string[]) {
   const s = { type: "string" } as const;
-  const { v, p } = args("say", argv, { ticket: s, link: s, kind: s, via: s, answers: { type: "string", multiple: true } }, [1, Infinity]);
+  const { v, p } = args("say", argv, { ticket: s, link: s, kind: s, via: s, answers: { type: "string", multiple: true }, file: { type: "string", multiple: true } }, [1, Infinity]);
   const kind = str(v.kind) ?? "note";
   if (!(KINDS as readonly string[]).includes(kind))
     throw new UsageError(`say: --kind: invalid choice: ${pyRepr(kind)} (choose from ${KINDS.map(pyRepr).join(", ")})`);
@@ -914,7 +916,7 @@ function cmdSay(ws: Workspace, argv: string[]) {
   // A decision with no ticket is a card of its own: a later block on the item cannot fold into it.
   if (kind === "decision" && !str(v.ticket))
     console.error(`say: a decision with no --ticket: if the item is blocked on it later, fold the block in with factory state <T> blocked --asks <its id>`);
-  say(ws, p, { ticket: str(v.ticket), link: str(v.link), kind: kind as Kind, via: via as Via | undefined });
+  say(ws, p, { ticket: str(v.ticket), link: str(v.link), kind: kind as Kind, via: via as Via | undefined, files: (v.file as unknown as string[] | undefined) ?? [] });
   if (answers.length) {
     const r = markHandledMany(ws, answers, false, false);
     if (!r.ok) throw new FactoryError(`say: posted, but could not mark ${answers.join(", ")} handled: ${r.error}`);

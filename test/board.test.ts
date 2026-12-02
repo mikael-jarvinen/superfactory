@@ -6,7 +6,7 @@ import { after, test } from "node:test";
 import { attachmentsDir, inboxHeld, leaveNote, MAX_CHARS, pageText, postMessage, readCursor } from "../src/board/inbox.js";
 import { serve } from "../src/board/server.js";
 import { transition } from "../src/state.js";
-import { readTail } from "../src/messages.js";
+import { readTail, say } from "../src/messages.js";
 import { pyDumps } from "../src/util.js";
 import { openWorkspace } from "../src/workspace.js";
 import { CLI, GROUPED, tempWorkspace } from "./helpers.js";
@@ -207,6 +207,47 @@ test("the server: agent avatars from the workspace", { skip: noInboxLock }, asyn
   assert.equal(await img.text(), "RIFF-ada");
   for (const p of ["/avatars/notes.txt", "/avatars/cal.webp", "/avatars/..%2Fportraits%2Favatars%2Fada.webp", "/avatars/Ada.webp"])
     assert.equal((await get(p)).status, 404, p);
+});
+
+// Files the lead sends: the row reaches the page with them, an image or video is served as itself,
+// anything else only as a download, and a video answers range requests, which Safari plays from.
+test("the server: files sent with say --file", { skip: noInboxLock }, async () => {
+  const dir = tempWorkspace();
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  process.env.CLAUDE_BIN = join(dir, "bin", "claude");
+  const ws = openWorkspace(dir);
+  writeFileSync(join(dir, "clip.mp4"), "0123456789");
+  writeFileSync(join(dir, "page.html"), "<script>alert(1)</script>");
+  writeFileSync(join(dir, "shot.png"), "PNG");
+  say(ws, ["three files"], { files: [join(dir, "clip.mp4"), join(dir, "page.html"), join(dir, "shot.png")] }, () => {});
+
+  const board = await serve(ws, { host: "127.0.0.1", port: 0 });
+  after(() => board.close());
+  const get = async (p: string, headers: Record<string, string> = {}) => fetch(board.url + p, { headers });
+  const [row] = (await (await get("/api/messages")).json()).messages;
+  assert.deepEqual(row.files.map((f: { name: string; size: number }) => [f.name, f.size]), [["clip.mp4", 10], ["page.html", 25], ["shot.png", 3]]);
+  const [clip, page, shot] = row.files.map((f: { file: string }) => "/attachments/" + f.file);
+
+  const png = await get(shot);
+  assert.equal(png.headers.get("content-type"), "image/png");
+  assert.equal(png.headers.get("content-disposition"), null);
+  const html = await get(page);
+  assert.equal(html.headers.get("content-type"), "application/octet-stream");
+  assert.equal(html.headers.get("content-disposition"), "attachment");
+  assert.equal(html.headers.get("x-content-type-options"), "nosniff");
+
+  const whole = await get(clip);
+  assert.equal(whole.headers.get("content-type"), "video/mp4");
+  assert.equal(whole.headers.get("accept-ranges"), "bytes");
+  assert.equal(await whole.text(), "0123456789");
+  const part = await get(clip, { Range: "bytes=2-5" });
+  assert.equal(part.status, 206);
+  assert.equal(part.headers.get("content-range"), "bytes 2-5/10");
+  assert.equal(await part.text(), "2345");
+  assert.equal(await (await get(clip, { Range: "bytes=7-" })).text(), "789");
+  assert.equal(await (await get(clip, { Range: "bytes=-3" })).text(), "789");
+  assert.equal((await get(clip, { Range: "bytes=10-" })).status, 416);
+  assert.equal((await get("/attachments/..%2Fmessages.jsonl")).status, 404);
 });
 
 // A message reaches the lead as the human's own instruction, so another site's page must not post one.

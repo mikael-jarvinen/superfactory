@@ -2,6 +2,10 @@
 const when = m => m == null ? '' : m < 1 ? 'just now' : m < 60 ? m + 'm ago'
               : m < 1440 ? Math.floor(m/60) + 'h ago' : Math.floor(m/1440) + 'd ago';
 
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i, VIDEO_EXT = /\.(mp4|m4v|webm|mov)$/i;
+const bytes = n => n == null ? '' : n < 1024 ? n + ' B' : n < 1048576 ? (n/1024).toFixed(n < 10240 ? 1 : 0) + ' KB'
+                 : (n/1048576).toFixed(n < 10485760 ? 1 : 0) + ' MB';
+
 let pressing = false, lastList = '', named = false;
 document.getElementById('list').addEventListener('mousedown', () => { pressing = true; });
 addEventListener('mouseup', () => { pressing = false; });
@@ -32,8 +36,19 @@ function render(d){
       ? `<div class="slot">${mine ? `<span class="av human-av" aria-hidden="true">${esc(cap(d.human).charAt(0))}</span>` : face(d.lead_avatar, 'm', lead)}</div>`
       : '';
     const imgs = m.images || (m.image ? [m.image] : []);
-    const shots = imgs.length
-      ? `<div class="shots">${imgs.map(f => `<div class="shot"><a href="/attachments/${esc(f)}" target="_blank" rel="noopener" data-lightbox="/attachments/${esc(f)}"><img src="/attachments/${esc(f)}" alt="screenshot" loading="lazy"></a></div>`).join('')}</div>`
+    // Files sent with `factory say --file`: images join the screenshots, videos play in place, and
+    // anything else is a download link under its own name.
+    const files = m.files || [];
+    const kindOf = f => IMAGE_EXT.test(f.file) ? 'image' : VIDEO_EXT.test(f.file) ? 'video' : 'file';
+    const shot = (f, alt) => `<div class="shot"><a href="/attachments/${esc(f)}" target="_blank" rel="noopener" data-lightbox="/attachments/${esc(f)}"><img src="/attachments/${esc(f)}" alt="${esc(alt)}" loading="lazy"></a></div>`;
+    const pics = [...imgs.map(f => shot(f, 'screenshot')), ...files.filter(f => kindOf(f) === 'image').map(f => shot(f.file, f.name))];
+    const shots = pics.length ? `<div class="shots">${pics.join('')}</div>` : '';
+    const videos = files.filter(f => kindOf(f) === 'video')
+      // #t=0.1 makes the browser paint the first frame instead of an empty box until play.
+      .map(f => `<div class="video"><video controls preload="metadata" src="/attachments/${esc(f.file)}#t=0.1" title="${esc(f.name)}"></video></div>`).join('');
+    const others = files.filter(f => kindOf(f) === 'file');
+    const downloads = others.length
+      ? `<div class="files">${others.map(f => `<a class="file" href="/attachments/${esc(f.file)}" download="${esc(f.name)}"><span class="fname">${esc(f.name)}</span><span class="fsize">${esc(bytes(f.size))}</span></a>`).join('')}</div>`
       : '';
     const rcptMark = m.receipt === 'seen' ? '&#10003;&#10003; ' : m.receipt === 'delivered' ? '&#10003; ' : '';
     return `
@@ -46,7 +61,7 @@ function render(d){
         <span class="when">${esc(when(m.age_min))}</span>
       </div>
       ${m.text ? `<div class="body">${md(m.text)}</div>` : ''}
-      ${shots}
+      ${shots}${videos}${downloads}
       ${m.link ? `<div class="link"><a href="${esc(m.link)}" target="_blank" rel="noopener">${esc(m.link)} &#8599;</a></div>` : ''}
     </div></div>`;
   }).join('') : '<div class="none">No messages yet.</div>';
