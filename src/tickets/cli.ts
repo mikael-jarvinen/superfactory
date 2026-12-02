@@ -24,8 +24,8 @@ export const TICKET_USAGE = `  ticket ...                      the local tracker
                                   which names the ticket, or --asked quoting the human's ok. One
                                   ok closes one ticket. Every other move is free.
     label <ref> add|rm <name> [--as A]
-    describe <ref> (<text> | --file F) [--as A]
-                                  append to the description; it is never replaced from here
+    describe <ref> (<text> | --file F) [--replace] [--as A]
+                                  append to the description, or replace it with --replace
     comment <ref> (<text> | --file F) [--as A]
     relate <ref> blocked_by|blocks|relates_to|duplicate_of <ref> [--remove] [--as A]
     link <ref> <url> [title] [--as A]
@@ -151,19 +151,27 @@ export function cmdTicket(ws: Workspace, argv: string[]): number | Promise<numbe
       console.log(r.changed ? `  ${key}: ${op} ${p[2]}` : `  ${key} unchanged (${op} ${p[2]})`);
       return 0;
     }
-    case "describe":
-    case "comment": {
-      const { v, p } = parse(`ticket ${sub}`, rest, { file: { type: "string" }, ...as }, 1, 2);
+    case "describe": {
+      const { v, p } = parse("ticket describe", rest, { file: { type: "string" }, replace: { type: "boolean" }, ...as }, 1, 2);
       const actor = cliActor(ws, s(v.as));
       const key = T.resolveKey(ws, p[0] as string);
-      const text = textArg(`ticket ${sub}`, p[1], v.file);
-      if (sub === "describe") {
+      const text = textArg("ticket describe", p[1], v.file);
+      if (v.replace) {
+        T.rewrite(ws, key, text, actor.name);
+        console.log(`  ${key}: description replaced`);
+      } else {
         T.describe(ws, key, text, actor.name);
         console.log(`  ${key}: description appended to`);
-      } else {
-        const c = T.comment(ws, key, text, actor.name);
-        console.log(`  ${key}: comment ${c.id} added`);
       }
+      return 0;
+    }
+    case "comment": {
+      const { v, p } = parse("ticket comment", rest, { file: { type: "string" }, ...as }, 1, 2);
+      const actor = cliActor(ws, s(v.as));
+      const key = T.resolveKey(ws, p[0] as string);
+      const text = textArg("ticket comment", p[1], v.file);
+      const c = T.comment(ws, key, text, actor.name);
+      console.log(`  ${key}: comment ${c.id} added`);
       return 0;
     }
     case "relate": {

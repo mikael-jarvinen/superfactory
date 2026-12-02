@@ -419,7 +419,7 @@ test("the CLI: create, list by project, move with its guards, describe appends, 
   const log = readFileSync(join(dir, "state", "tracker", "tickets", "RPE", "RPE-1.jsonl"), "utf8");
   assert.match(log, /"asked":"go ahead with the plan view"/);
   assert.match(log, /"merged":"#95"/);
-  ok(["ticket", "describe", "RPE-1", "second words"]);
+  assert.match(ok(["ticket", "describe", "RPE-1", "second words"]), /RPE-1: description appended to/);
   no(["ticket", "describe", "RPE-1", "- a list item"], /Unknown option|unexpected|unknown/i);
   ok(["ticket", "describe", "RPE-1", "--", "- a list item"]);
   ok(["ticket", "comment", "RPE-1", "a note", "--as", "cal"]);
@@ -441,6 +441,113 @@ test("the CLI: create, list by project, move with its guards, describe appends, 
   assert.match(ok(["wiki", "list"]), /RPE\/vision +Vision/);
   assert.equal(ok(["wiki", "history", "RPE/vision"]).trim().split("\n").length, 2);
   no(["wiki", "show", "vision"], /name the project/);
+});
+
+test("store: describe appends and rewrite replaces with event trail and validation", () => {
+  const ws = openWorkspace(tempWorkspace(LOCAL()));
+  const old = "2026-01-02T03:04:05.000Z";
+  T.create(ws, { project: "RPE", number: 10, t: old, title: "empty first" }, IMPORT);
+  T.create(ws, { project: "RPE", number: 11, t: old, title: "has body", body: "initial body\n" }, IMPORT);
+
+  // default describe appends to empty and non-empty descriptions
+  assert.equal(T.describe(ws, "RPE-10", "first note", "ada").body, "first note");
+  assert.equal(T.describe(ws, "RPE-10", "second note", "bea").body, "first note\n\nsecond note");
+  assert.equal(T.describe(ws, "RPE-11", "appended line", "ada").body, "initial body\n\nappended line");
+  assert.throws(() => T.describe(ws, "RPE-10", "   \n", "ada"), /the addition is empty/);
+
+  // rewrite replaces description cleanly as an agent and advances updated
+  const replaced = T.rewrite(ws, "RPE-11", "fresh body\nwith two lines\n", "bea");
+  assert.equal(replaced.body, "fresh body\nwith two lines\n");
+  assert.ok(replaced.updated > old, "rewrite updates the timestamp");
+
+  // audit trail keeps prior events alongside the body replacement
+  const events = T.readEvents(ws, "RPE-11");
+  assert.deepEqual(events.map((e) => e.op), ["create", "describe", "body"]);
+  const last = events[events.length - 1]!;
+  assert.equal(last.op, "body");
+  assert.equal(last.by, "bea");
+  assert.equal(last.t, replaced.updated);
+
+  // appending after a rewrite joins cleanly
+  assert.equal(T.describe(ws, "RPE-11", "afterword", "ada").body, "fresh body\nwith two lines\n\nafterword");
+
+  // validation: non-empty required by default, allowEmpty clears for the board, missing ticket fails
+  assert.throws(() => T.rewrite(ws, "RPE-11", "", "ada"), /the description is empty/);
+  assert.throws(() => T.rewrite(ws, "RPE-11", "  \n\t ", "ada"), /the description is empty/);
+  assert.throws(() => T.rewrite(ws, "RPE-999", "x", "ada"), /no ticket RPE-999/);
+  assert.equal(T.rewrite(ws, "RPE-11", "", "Alex", { allowEmpty: true }).body, "");
+});
+
+test("the CLI: ticket describe appends by default and replaces with --replace", () => {
+  const dir = tempWorkspace(LOCAL());
+  const ok = (args: string[]) => {
+    const r = factory(dir, args);
+    assert.equal(r.status, 0, `${args.join(" ")}: ${r.stderr}`);
+    return r.stdout;
+  };
+  const no = (args: string[], re: RegExp) => {
+    const r = factory(dir, args);
+    assert.notEqual(r.status, 0, args.join(" "));
+    assert.match(r.stderr, re);
+  };
+
+  assert.match(ok(["--help"]), /describe <ref> \(<text> \| --file F\) \[--replace\] \[--as A\]/);
+
+  // RPE-1 starts with empty description; RPE-2 starts with existing text
+  ok(["ticket", "create", "--project", "RPE", "--title", "Empty start"]);
+  ok(["ticket", "create", "--project", "RPE", "--title", "Filled start", "--body", "original text"]);
+
+  // default append on empty and non-empty
+  assert.match(ok(["ticket", "describe", "RPE-1", "first para"]), /RPE-1: description appended to/);
+  assert.match(ok(["ticket", "describe", "RPE-1", "second para"]), /RPE-1: description appended to/);
+  assert.equal((JSON.parse(ok(["ticket", "show", "RPE-1", "--json"])) as T.Ticket).body, "first para\n\nsecond para");
+
+  assert.match(ok(["ticket", "describe", "RPE-2", "more detail"]), /RPE-2: description appended to/);
+  assert.equal((JSON.parse(ok(["ticket", "show", "RPE-2", "--json"])) as T.Ticket).body, "original text\n\nmore detail");
+
+  // --replace with inline text
+  assert.match(ok(["ticket", "describe", "RPE-2", "clean slate", "--replace"]), /RPE-2: description replaced/);
+  const afterInline = JSON.parse(ok(["ticket", "show", "RPE-2", "--json"])) as T.Ticket;
+  assert.equal(afterInline.body, "clean slate");
+
+  // --replace with --file and --as
+  const descFile = join(dir, "desc.md");
+  writeFileSync(descFile, "## Goal\n\nShip the rewrite.\n");
+  assert.match(ok(["ticket", "describe", "RPE-2", "--file", descFile, "--replace", "--as", "bea"]), /RPE-2: description replaced/);
+  const afterFile = JSON.parse(ok(["ticket", "show", "RPE-2", "--json"])) as T.Ticket;
+  assert.equal(afterFile.body, "## Goal\n\nShip the rewrite.\n");
+  assert.ok(afterFile.updated >= afterInline.updated);
+
+  // --replace with leading dash text after --
+  assert.match(ok(["ticket", "describe", "RPE-1", "--replace", "--", "- bullet one"]), /RPE-1: description replaced/);
+  assert.equal((JSON.parse(ok(["ticket", "show", "RPE-1", "--json"])) as T.Ticket).body, "- bullet one");
+
+  // event log preserves history and records actor on body replacement
+  const events = T.readEvents(openWorkspace(dir), "RPE-2");
+  assert.deepEqual(events.map((e) => [e.op, e.by]), [
+    ["create", "ada"],
+    ["describe", "ada"],
+    ["body", "ada"],
+    ["body", "bea"],
+  ]);
+  assert.equal(events[events.length - 1]!.t, afterFile.updated);
+
+  // subsequent default append still works after --replace
+  assert.match(ok(["ticket", "describe", "RPE-2", "extra note"]), /RPE-2: description appended to/);
+  assert.equal((JSON.parse(ok(["ticket", "show", "RPE-2", "--json"])) as T.Ticket).body, "## Goal\n\nShip the rewrite.\n\nextra note");
+
+  // validation and error handling
+  const emptyFile = join(dir, "empty.md");
+  writeFileSync(emptyFile, "   \n\n");
+  no(["ticket", "describe", "RPE-2", "", "--replace"], /the description is empty/);
+  no(["ticket", "describe", "RPE-2", "   ", "--replace"], /the description is empty/);
+  no(["ticket", "describe", "RPE-2", "--file", emptyFile, "--replace"], /the description is empty/);
+  no(["ticket", "describe", "RPE-2", "--replace"], /missing the text/);
+  no(["ticket", "describe", "RPE-2", "inline", "--file", descFile, "--replace"], /not both/);
+  no(["ticket", "describe", "RPE-999", "body", "--replace"], /no ticket RPE-999/);
+  no(["ticket", "describe", "RPE-2", "body", "--replace", "--unknown"], /Unknown option|unknown/i);
+  no(["ticket", "describe", "RPE-2", "body", "--replace", "--as", "Alex"], /writes as an agent/);
+  no(["ticket", "comment", "RPE-2", "hi", "--replace"], /Unknown option|unknown/i);
 });
 
 test("wiki store: a save over a changed page is refused, and a new page must not exist", () => {
@@ -504,6 +611,9 @@ test("the board: tickets and wiki pages, the API writes as the human, a stale wi
   assert.equal(tk.body, "replaced");
   assert.deepEqual(tk.labels, ["story", "task"]);
   assert.equal(tk.comments[0]?.by, "Alex");
+  const cleared = await post("/api/tickets/RPE-1", { op: "body", body: "" });
+  assert.equal(cleared.status, 200);
+  assert.equal((cleared.body.ticket as T.Ticket).body, "");
   const list = (await get("/api/tickets?project=RPE")).body as { tickets: { key: string; comments: number }[] };
   assert.deepEqual(list.tickets.map((t) => [t.key, t.comments]), [["RPE-2", 0], ["RPE-1", 1]], "the open one first, then the Done one");
 
