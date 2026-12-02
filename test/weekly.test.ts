@@ -264,7 +264,8 @@ test("the weekly chart is served and drawn: two lines, the limit, and each week'
   const proj = join(cfg, "projects", "-p");
   mkdirSync(proj, { recursive: true });
   const now = Date.now();
-  const reset = Math.ceil(now / WEEK) * WEEK + 11 * HOUR; // a reset ahead of now
+  // A reset three days ahead on a whole minute, so now is always mid-week regardless of when the test runs.
+  const reset = Math.floor(now / 60_000) * 60_000 + 3 * 24 * HOUR;
   writeFileSync(join(proj, "s.jsonl"), [
     call(reset - 3 * WEEK + HOUR, "w1", "claude-opus-5-5", opusOut(5e6)),
     refusal(reset - 3 * WEEK + 2 * HOUR, reset - 2 * WEEK),
@@ -332,9 +333,97 @@ test("the weekly chart is served and drawn: two lines, the limit, and each week'
   assert.match(doc.getElementById("wlegend")!.textContent!, /estimated, from transcripts.*actual/);
   assert.match(doc.getElementById("wnote")!.textContent!, /weekly limit of \$100: the mean of 1 week the limit was hit\./);
   // a pointer over the chart shows both figures at that time
-  const svg = doc.querySelector("#wchart svg")!;
-  (svg as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () => ({ left: 0, top: 0, width: 320, height: 220 } as DOMRect);
-  doc.getElementById("wchart")!.dispatchEvent(new w.MouseEvent("pointermove", { clientX: 300 }) as Event);
-  assert.match(doc.getElementById("wtip")!.textContent!, /estimated.*%.*actual/);
-  assert.match(doc.getElementById("wtip")!.textContent!, /tokens1\.00Minput0output1\.00Mcache read0cache write0/, "the tokens at that time, by type");
+  const hover = (clientX: number) => {
+    const chart = doc.getElementById("wchart")!;
+    chart.dispatchEvent(new w.MouseEvent("pointerleave") as Event);
+    const svg = doc.querySelector("#wchart svg")!;
+    (svg as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () => ({ left: 0, top: 0, width: 320, height: 220 } as DOMRect);
+    chart.dispatchEvent(new w.MouseEvent("pointermove", { clientX }) as Event);
+    return doc.getElementById("wtip")!.textContent!;
+  };
+  const lim = doc.querySelector("line.lim")!;
+  const plotL = Number(lim.getAttribute("x1"));
+  const plotR = Number(lim.getAttribute("x2"));
+  const hitWeekX = plotL + ((reset - 3 * WEEK + 3 * 24 * HOUR - d.start) / (d.end - d.start)) * (plotR - plotL);
+  const pastTip = hover(hitWeekX);
+  assert.match(pastTip, /estimated100%actual–/);
+  assert.match(pastTip, /tokens5\.00Minput0output5\.00Mcache read0cache write0/, "the hit week's tokens on hover");
+  const nowTip = hover(plotR);
+  assert.match(nowTip, /estimated20%actual30%/);
+  assert.match(nowTip, /tokens1\.00Minput0output1\.00Mcache read0cache write0/, "the tokens at that time, by type");
+});
+
+test("the weekly chart's reset and hover hold across edge times of the week", () => {
+  const R = Date.parse("2026-12-03T11:00:00Z"); // Thursday 11:00 UTC
+  // Reset boundary stepping: end is always the first reset strictly after now.
+  assert.equal(weekly([], [{ at: R - 2000, percent: 10, resets_at: R }], R - 1000).end, R, "just before reset");
+  assert.equal(weekly([], [{ at: R - 2000, percent: 10, resets_at: R }], R).end, R + WEEK, "at reset");
+  assert.equal(weekly([], [{ at: R - WEEK - 2000, percent: 10, resets_at: R }], R - WEEK - 1000).end, R - WEEK, "more than a week before a named reset");
+
+  const dom = new JSDOM(`<!doctype html><div id="weekly"></div>`, { runScripts: "outside-only", url: "http://127.0.0.1/analytics", pretendToBeVisual: true });
+  after(() => dom.window.close());
+  const w = dom.window;
+  Object.assign(w, { fetch: async () => ({ ok: false, status: 503, json: async () => null }), setInterval: () => 0 });
+  const ctx = dom.getInternalVMContext();
+  for (const f of ["common.js", "weekly.js"])
+    new vm.Script(readFileSync(new URL(`../src/board/static/${f}`, import.meta.url), "utf8"), { filename: f }).runInContext(ctx);
+  const doc = w.document;
+  const render = (w as unknown as { renderWeekly: (d: unknown) => void }).renderWeekly;
+  const hover = (clientX: number) => {
+    const chart = doc.getElementById("wchart")!;
+    chart.dispatchEvent(new w.MouseEvent("pointerleave") as Event);
+    const svg = doc.querySelector("#wchart svg")!;
+    (svg as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () => ({ left: 0, top: 0, width: 320, height: 220 } as DOMRect);
+    chart.dispatchEvent(new w.MouseEvent("pointermove", { clientX }) as Event);
+    return doc.getElementById("wtip")!.textContent!;
+  };
+
+  const cases = [
+    { label: "just after reset", now: R - WEEK + 10 * 60_000, callAt: R - WEEK + 5 * 60_000, checkBeforeCallAt300: false },
+    { label: "mid-week", now: R - 3 * 24 * HOUR - 12 * HOUR, callAt: R - 3 * 24 * HOUR - 13 * HOUR, checkBeforeCallAt300: false },
+    { label: "late week (within 18h 40m of reset)", now: R - 15 * HOUR, callAt: R - 16 * HOUR, checkBeforeCallAt300: true },
+    { label: "just before reset", now: R - 5 * 60_000, callAt: R - HOUR - 5 * 60_000, checkBeforeCallAt300: true },
+  ];
+
+  for (const c of cases) {
+    const cfg = tempDir();
+    const dir = join(cfg, "projects", "-p");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "s.jsonl"), [
+      call(R - 3 * WEEK + HOUR, "w1", "claude-opus-5-5", opusOut(5e6)),
+      refusal(R - 3 * WEEK + 2 * HOUR, R - 2 * WEEK),
+      call(c.callAt, "w2", "claude-opus-5-5", opusOut(1e6)),
+    ].join("\n") + "\n");
+    const r = new TranscriptUsage().read(dir);
+    const d = weekly(r, [{ at: c.now, percent: 30, resets_at: R }], c.now);
+    assert.equal(d.end, R, c.label);
+    assert.equal(d.start, R - 3 * WEEK, c.label);
+    render(d);
+
+    const lim = doc.querySelector("line.lim")!;
+    const plotL = Number(lim.getAttribute("x1"));
+    const plotR = Number(lim.getAttribute("x2"));
+    const nowX = Number(doc.querySelector("line.now")!.getAttribute("x1"));
+    assert.ok(nowX > plotL && nowX < plotR, `${c.label}: now line inside plot`);
+
+    // Hovering in week 1 reads the hit week's figures.
+    const hitWeekX = plotL + ((R - 3 * WEEK + 3 * 24 * HOUR - d.start!) / (d.end! - d.start!)) * (plotR - plotL);
+    const hitTip = hover(hitWeekX);
+    assert.match(hitTip, /estimated100%actual–/, c.label);
+    assert.match(hitTip, /tokens5\.00Minput0output5\.00Mcache read0cache write0/, c.label);
+
+    // Late in the week, clientX 300 sits at reset - 18h 40m, before the current-week call and sample.
+    if (c.checkBeforeCallAt300) {
+      const earlierTip = hover(300);
+      assert.match(earlierTip, /estimated0\.0%actual–/, `${c.label}: pointer before current-week call`);
+      assert.match(earlierTip, /tokens0input0output0cache read0cache write0/, `${c.label}: zero tokens before current-week call`);
+    }
+
+    // Hovering at the plot's right edge or just past the now line clamps to now.
+    for (const x of [Math.min(plotR, nowX + 1), plotR]) {
+      const tip = hover(x);
+      assert.match(tip, /estimated20%actual30%/, `${c.label} at x=${x}`);
+      assert.match(tip, /tokens1\.00Minput0output1\.00Mcache read0cache write0/, `${c.label} at x=${x}`);
+    }
+  }
 });
