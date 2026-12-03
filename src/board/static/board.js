@@ -178,7 +178,7 @@ function waitingStrip(d){
 
 function work(d){
   const emptyCols = [];
-  const cols = d.columns.map(col => {
+  const cols = d.columns.map((col, ci) => {
     const mine = d.waiting_on_you.includes(col);
     const here = d.tickets.filter(t => t.column === col);
     if(!here.length) emptyCols.push(col);
@@ -198,7 +198,7 @@ function work(d){
     return `<div class="col ${mine ? 'you' : ''} ${here.length ? '' : 'none'}" data-col="${esc(col)}" id="col-${esc(col)}">
       <div class="colhead"><span class="cdot" aria-hidden="true"></span><h3>${esc(colLabel(col))}</h3><span class="count">${here.length}</span></div>
       <p class="why">${esc(d.descriptions[col] || '')}</p>
-      ${cards || '<div class="empty">No items</div>'}</div>`;
+      ${cards || `<div class="empty">${quiet('No items', ci)}</div>`}</div>`;
   }).join('');
   const hasEmptyToggle = emptyCols.length && emptyCols.length < d.columns.length;
   const toggleBtn = hasEmptyToggle
