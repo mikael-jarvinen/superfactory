@@ -1,0 +1,184 @@
+/* The festive look, on for all of December (common.js sets data-festive on the root by the viewer's
+   own date; ?festive=1 or ?festive=0 overrides it). Everything here is scoped to that attribute, is
+   presentational only, catches no clicks, and adds nothing to the layout: the garland sits inside the
+   header's own bottom edge, the baubles in the header's empty middle, the snow and ornaments behind
+   every card, and the hats over the avatars. */
+
+/* A warmer ground and a pine-green accent; red, gold and white are kept for the decorations, so the
+   accent never reads as an error. The tints are made opaque over the ground, so no flake ever shows
+   through a tinted panel or passes behind its text. */
+:root[data-festive]{
+  --ground:#f7f5f0;
+  --header-bg:rgba(247,245,240,.86);
+  --raised:#f0ede6;
+  --mute:#5f6b7e;
+  --accent:#17694a;
+  --accent-hover:#10533a;
+  --accent-ink:#ffffff;
+  --accent-bg:color-mix(in srgb,#17694a 9%,var(--ground));
+  --accent-line:rgba(23,105,74,.28);
+  --cool-bg:color-mix(in srgb,#1d4ed8 8%,var(--ground));
+  --festive-red:#c0262f;
+  --festive-gold:#d9a521;
+  --festive-snow:rgba(118,150,190,.5);
+}
+@media (prefers-color-scheme:dark){
+  :root[data-festive]:not([data-theme="light"]){
+    --ground:#0c0d0c;
+    --header-bg:rgba(12,13,12,.84);
+    --raised:#1b1f1c;
+    --mute:#747f94;
+    --accent:#5fcf9b;
+    --accent-hover:#7fdcb1;
+    --accent-ink:#08100c;
+    --accent-bg:color-mix(in srgb,#5fcf9b 13%,var(--ground));
+    --accent-line:rgba(95,207,155,.32);
+    --cool-bg:color-mix(in srgb,#60a5fa 12%,var(--ground));
+    --ok-bg:color-mix(in srgb,#4ade80 11%,var(--ground));
+    --you-bg:color-mix(in srgb,#fbbf24 10%,var(--ground));
+    --hot-bg:color-mix(in srgb,#f87171 11%,var(--ground));
+    --festive-red:#ef4b55;
+    --festive-gold:#f3c34b;
+    --festive-snow:rgba(226,236,248,.5);
+  }
+}
+:root[data-festive][data-theme="dark"]{
+  --ground:#0c0d0c;
+  --header-bg:rgba(12,13,12,.84);
+  --raised:#1b1f1c;
+  --mute:#747f94;
+  --accent:#5fcf9b;
+  --accent-hover:#7fdcb1;
+  --accent-ink:#08100c;
+  --accent-bg:color-mix(in srgb,#5fcf9b 13%,var(--ground));
+  --accent-line:rgba(95,207,155,.32);
+  --cool-bg:color-mix(in srgb,#60a5fa 12%,var(--ground));
+  --ok-bg:color-mix(in srgb,#4ade80 11%,var(--ground));
+  --you-bg:color-mix(in srgb,#fbbf24 10%,var(--ground));
+  --hot-bg:color-mix(in srgb,#f87171 11%,var(--ground));
+  --festive-red:#ef4b55;
+  --festive-gold:#f3c34b;
+  --festive-snow:rgba(226,236,248,.5);
+}
+
+/* The brand mark becomes a small tree in the same 22px tile. */
+:root[data-festive] .brand .mark{
+  background:linear-gradient(135deg,var(--festive-red) 0%,#17694a 100%);
+  box-shadow:0 1px 3px rgba(192,38,47,.35);
+}
+:root[data-festive] .brand .mark svg{display:none}
+:root[data-festive] .brand .mark::before{
+  content:"";
+  width:14px;
+  height:14px;
+  background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M7 .8l1 2-1-.3-1 .3z' fill='%23f3c34b'/%3E%3Cpath d='M7 2.2L3.6 6.4h1.8L2.6 9.8h2.2L1.8 13h10.4L9.2 9.8h2.2L8.6 6.4h1.8z' fill='%23fff'/%3E%3C/svg%3E") center/contain no-repeat;
+}
+
+/* A string of lights along the header's bottom edge, inside the header so it never overhangs. */
+.festive-garland{
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
+  height:9px;
+  pointer-events:none;
+  overflow:hidden;
+  background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 44 9' preserveAspectRatio='none'%3E%3Cpath d='M0 1.5Q22 7 44 1.5' fill='none' stroke='%2364748b' stroke-opacity='.55' stroke-width='1'/%3E%3C/svg%3E") 0 0/44px 9px repeat-x;
+}
+.festive-garland i{
+  position:absolute;
+  top:3px;
+  width:5px;
+  height:6px;
+  margin-left:-2.5px;
+  border-radius:50% 50% 50% 50%/40% 40% 60% 60%;
+  background:var(--c);
+  box-shadow:0 0 5px 1px var(--c);
+  animation:festive-twinkle 2.6s ease-in-out infinite;
+  animation-delay:var(--t);
+}
+@keyframes festive-twinkle{0%,100%{opacity:1}50%{opacity:.35}}
+
+/* Three small baubles hanging from the header's top edge, in its empty middle. They share the free
+   space with the status pill's own auto margin, and step aside on narrow screens. */
+.festive-baubles{
+  margin-left:auto;
+  align-self:flex-start;
+  width:64px;
+  height:44px;
+  flex:none;
+  pointer-events:none;
+}
+.festive-baubles svg{display:block;width:100%;height:100%}
+@media (max-width:960px){.festive-baubles{display:none}}
+
+/* Snow and ornaments, behind every card: the layer sits under the page's content and starts below
+   the header, so it shows only in the gaps between cards and never covers a card, a button or a
+   message. */
+.festive-sky{
+  position:fixed;
+  inset:56px 0 0;
+  z-index:-1;
+  overflow:hidden;
+  pointer-events:none;
+}
+.festive-sky .flake{
+  position:absolute;
+  top:-12px;
+  left:var(--x);
+  width:var(--s);
+  height:var(--s);
+  border-radius:50%;
+  background:var(--festive-snow);
+  box-shadow:0 0 4px var(--festive-snow);
+  animation:festive-fall var(--d) linear infinite;
+  animation-delay:var(--delay);
+}
+@keyframes festive-fall{
+  from{transform:translate3d(0,0,0)}
+  to{transform:translate3d(var(--drift),105vh,0)}
+}
+/* An empty column's dashed frame shows the page through it; give it the page's own ground so no
+   flake drifts behind its text. */
+:root[data-festive] .col.none{background:var(--ground)}
+.festive-sky .ornament{
+  position:absolute;
+  width:74px;
+  height:96px;
+  opacity:.9;
+}
+.festive-sky .ornament.left{left:14px;bottom:10px}
+.festive-sky .ornament.right{right:14px;bottom:10px;transform:scaleX(-1)}
+/* They hang in the side gutters of the centred pages, so they go where those gutters are narrow. */
+@media (max-width:1340px){.festive-sky .ornament{display:none}}
+
+/* A Santa hat on every agent picture, drawn over it so the picture files stay as they are. */
+.festive-hat{
+  position:relative;
+  display:inline-block;
+  flex:0 0 auto;
+  line-height:0;
+  vertical-align:middle;
+}
+.festive-hat::after{
+  content:"";
+  position:absolute;
+  left:-16%;
+  top:-42%;
+  width:82%;
+  height:66%;
+  pointer-events:none;
+  transform:rotate(-22deg);
+  background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 32'%3E%3Cpath d='M6 25C9 13 17 4 27 3c5 0 8 4 9 10-3-3-6-3-8-1-2 3-3 8-3 13z' fill='%23c0262f'/%3E%3Cpath d='M20 4c4-1 8 1 9 5' fill='none' stroke='%23fff' stroke-opacity='.25' stroke-width='2'/%3E%3Crect x='2' y='23' width='27' height='7.5' rx='3.75' fill='%23fff' stroke='%23e2e8f0' stroke-width='.8'/%3E%3Ccircle cx='36' cy='14' r='3.6' fill='%23fff' stroke='%23e2e8f0' stroke-width='.8'/%3E%3C/svg%3E") center/contain no-repeat;
+  filter:drop-shadow(0 1px 1px rgba(15,23,42,.25));
+}
+
+/* Nothing moves for anyone who asked for less motion: the lights stay lit and the snow lies still. */
+@media (prefers-reduced-motion:reduce){
+  .festive-garland i{animation:none}
+  .festive-sky .flake{animation:none;top:auto;bottom:var(--rest)}
+}
+@media print{
+  .festive-garland,.festive-baubles,.festive-sky{display:none}
+  .festive-hat::after{content:none}
+}
