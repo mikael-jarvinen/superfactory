@@ -84,6 +84,16 @@ test("classic: a JS file's message ids count only in a react-intl file", () => {
   assert.equal(textsReport("classic", d, () => read("const a = { id: 'show_more' };")).remark, "translations: no new texts");
 });
 
+test("classic: ids in a test file are fixture data, not message ids", () => {
+  const head = "import { useIntl } from 'react-intl';\nconst m = [{ id: 'u1', role: 'user' }];";
+  for (const file of ["src/js/a.test.tsx", "src/js/a.spec.js", "src/js/__tests__/a.tsx"]) {
+    const m = classic("show_more");
+    const read = { ...m, head: (p: string) => (p === file ? head : m.head(p)) };
+    assert.equal(textsReport("classic", diffOf(file, "const m = [{ id: 'u1', role: 'user' }, { id: 'a1', role: 'assistant' }];"), () => read).remark,
+      "translations: no new texts", file);
+  }
+});
+
 // ---------------------------------------------------------------- portal and public
 
 function modules(ns: string, key: string, except: string[] = [], committed = true) {

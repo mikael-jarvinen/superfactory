@@ -90,6 +90,8 @@ function uses(shape: Shape, file: string, text: string): Use[] {
       ];
       return keys.filter((k) => !CLASSIC_IGNORE.has(k)).map((key) => ({ key, group: "" }));
     }
+    // A test's `id:` is fixture data, such as a chat message's, not a message id.
+    if (/\.(test|spec)\.(js|jsx|ts|tsx)$/.test(file) || /(^|\/)__tests__\//.test(file)) return [];
     // Message ids; checkTexts counts them only in a file that uses react-intl, read whole.
     if (/\.(js|jsx|ts|tsx)$/.test(file)) return matches(/\bid:\s*['"]([a-z0-9_]+)['"]/g, text).map((key) => ({ key, group: "" }));
     return [];
