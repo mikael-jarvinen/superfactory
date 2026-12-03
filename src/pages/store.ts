@@ -175,6 +175,7 @@ export function renderPagesIndex(ws: Workspace): string {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pages &middot; Superfactory</title>
 <link rel="stylesheet" href="/static/base.css">
+<link rel="stylesheet" href="/static/festive.css">
 <link rel="stylesheet" href="/static/pages.css">
 <script src="/static/common.js"></script>
 </head>
