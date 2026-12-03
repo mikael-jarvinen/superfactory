@@ -85,9 +85,10 @@ const BAUBLES = '<svg viewBox="0 0 64 44" aria-hidden="true">'
     + `<circle cx="${x}" cy="${y}" r="6" fill="${c}"/><circle cx="${x - 2}" cy="${y - 2}" r="1.6" fill="#fff" fill-opacity=".55"/>`).join('')
   + '</svg>';
 
-// The garland and baubles in the header, and the snow and ornaments behind the page. Both are aria-hidden
-// and catch no clicks, and neither takes any room: the garland is positioned inside the header,
-// the sky is a fixed layer under the content.
+// The garland, baubles, countdown and sleigh in the header, and the snow, stars, drift and ornaments
+// behind the page. All of it is aria-hidden and catches no clicks, and none of it takes room from
+// the page: the garland and sleigh are positioned inside the header, the countdown only fills the
+// header's free middle, and the sky is a fixed layer under the content.
 function decorate(){
   const h = document.querySelector('header');
   if(h && !h.querySelector('.festive-garland')){
@@ -103,6 +104,19 @@ function decorate(){
     b.className = 'festive-baubles';
     b.innerHTML = BAUBLES;
     h.insertBefore(b, h.querySelector('.pulse'));
+    // The countdown takes the header's free middle, before the baubles, and gives way before it
+    // would ever push the nav or the pulse.
+    const c = document.createElement('span');
+    c.className = 'festive-count';
+    c.innerHTML = `${STAR}<span class="festive-count-words"></span>`;
+    h.insertBefore(c, b);
+    countdown(c.lastElementChild);
+    // Now and then a sleigh crosses the header's top edge, behind everything in it.
+    const sl = document.createElement('div');
+    sl.className = 'festive-sleigh';
+    sl.setAttribute('aria-hidden', 'true');
+    sl.innerHTML = `<span>${SLEIGH}</span>`;
+    h.appendChild(sl);
   }
   if(!document.querySelector('.festive-sky')){
     const s = document.createElement('div');
@@ -118,9 +132,120 @@ function decorate(){
     // The big ornaments only on the centred pages, whose side gutters have room for them.
     const corners = document.querySelector('.wrap')
       ? `<span class="ornament left">${ORNAMENT}</span><span class="ornament right">${ORNAMENT}</span>` : '';
-    s.innerHTML = flakes + corners;
+    // Gold stars that twinkle in the gaps, a few to a screen.
+    const stars = Array.from({length: 14}, (_, i) => {
+      const r = k => ((i + 3) * k) % 89 / 89;
+      return `<i class="twinkle" style="left:${(4 + r(41) * 92).toFixed(1)}%;top:${(6 + r(23) * 70).toFixed(1)}%;`
+        + `--s:${(9 + r(13) * 8).toFixed(0)}px;--t:${(-r(61) * 4).toFixed(1)}s"></i>`;
+    }).join('');
+    s.innerHTML = flakes + stars + `<div class="festive-drift">${DRIFT}</div>` + corners;
     document.body.prepend(s);
   }
+}
+
+const STAR = '<svg class="festive-star" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 .8l1.9 4.6 4.9.4-3.7 3.2 1.1 4.8L8 11.3l-4.2 2.5 1.1-4.8L1.2 5.8l4.9-.4z" fill="var(--festive-gold)"/></svg>';
+
+// Two reindeer, Rudolph in front, pulling a sleigh with a sack of presents.
+const SLEIGH = '<svg viewBox="0 0 120 26" aria-hidden="true">'
+  + [[52, null], [82, '#ef4444']].map(([x, nose]) =>
+    `<g transform="translate(${x} 4)"><path d="M4 9c3-2 13-2 17 0l2-4 2 1-1 4c2 1 2 4 0 5l1 6h-2l-1-5-2 1 1 4h-2l-1-4h-9l-1 4H6l1-4-2-1-1 5H2l1-6C1 13 1 11 4 9z" fill="#8a5a3b"/>`
+    + `<path d="M23 5l-1-4M23 3l2-2M21 2l-2-1" stroke="#b08968" stroke-width="1.1" stroke-linecap="round" fill="none"/>`
+    + `<circle cx="24.6" cy="9.4" r="${nose ? 1.6 : .9}" fill="${nose || '#3b2a1e'}"/></g>`).join('')
+  + '<path d="M36 15h20M75 15h11" stroke="#d9a521" stroke-width=".9"/>'
+  + '<g transform="translate(-62 0)">'
+  + '<path d="M98 8H72c-4 0-6 3-6 7v2h28c3 0 4-2 4-4z" fill="#c0262f"/>'
+  + '<path d="M72 8h26" stroke="#d9a521" stroke-width="1.4"/>'
+  + '<path d="M100 21H68c-3 0-5-2-5-4" stroke="#d9a521" stroke-width="1.6" fill="none" stroke-linecap="round"/>'
+  + '<path d="M94 17l1 4M72 17l-1 4" stroke="#d9a521" stroke-width="1.2"/>'
+  + '<path d="M84 8c1-6-9-7-10-2l-1 2z" fill="#8a5a3b"/>'
+  + '<rect x="74" y="2.5" width="6" height="5.5" rx="1" fill="#2f9e6b"/><path d="M77 2.5v5.5" stroke="#f3c34b" stroke-width="1"/>'
+  + '</g></svg>';
+
+// Rolling snow along the foot of the page, behind every card.
+const DRIFT = '<svg viewBox="0 0 1200 80" preserveAspectRatio="none" aria-hidden="true">'
+  + '<path d="M0 46C90 22 170 30 250 42s160 6 240-12 190-14 270 8 150 18 240 0 140-20 200-8v110H0z" fill="var(--festive-drift-back)"/>'
+  + '<path d="M0 60c110-24 210-18 300-4s170 10 260-6 200-10 280 10 170 10 250-6 80-6 110-2v28H0z" fill="var(--festive-drift)"/>'
+  + '<path d="M0 60c110-24 210-18 300-4s170 10 260-6 200-10 280 10 170 10 250-6 80-6 110-2" fill="none" stroke="var(--festive-drift-edge)" stroke-width="1.5" vector-effect="non-scaling-stroke"/>'
+  + '</svg>';
+
+// A small tree with presents under it, for a work column with nothing in it.
+const LITTLE_TREE = '<svg class="festive-tree" viewBox="0 0 40 34" aria-hidden="true">'
+  + '<path d="M14 0l1.2 2.6 2.8.3-2.1 1.9.6 2.8L14 6.2l-2.5 1.4.6-2.8L10 2.9l2.8-.3z" fill="var(--festive-gold)"/>'
+  + '<path d="M14 6l-6 8h3l-6 8h4l-6 8h22l-6-8h4l-6-8h3z" fill="#1f7a52"/>'
+  + '<circle cx="12" cy="15" r="1.3" fill="#ef4b55"/><circle cx="17" cy="21" r="1.3" fill="#f3c34b"/><circle cx="9" cy="25" r="1.3" fill="#60a5fa"/><circle cx="19" cy="27" r="1.3" fill="#ef4b55"/>'
+  + '<rect x="12.5" y="30" width="3" height="4" fill="#8a5a3b"/>'
+  + '<rect x="24" y="24" width="9" height="10" rx="1" fill="#c0262f"/><path d="M28.5 24v10M24 28h9" stroke="#f3c34b" stroke-width="1.4"/>'
+  + '<rect x="33" y="28" width="7" height="6" rx="1" fill="#2563eb"/><path d="M36.5 28v6" stroke="#fff" stroke-width="1.2"/>'
+  + '</svg>';
+
+// What an empty place says in the season; the plain words the rest of the year.
+const QUIET = ['Nothing under the tree yet', 'All quiet at the North Pole', 'The elves are on a cocoa break',
+  'Not a creature is stirring', 'Snowed in, nothing here', 'An empty stocking, for now', 'The sleigh is still on its way'];
+const quiet = (plain, i = 0, tree = true) => FESTIVE ? esc(QUIET[i % QUIET.length]) + (tree ? LITTLE_TREE : '') : esc(plain);
+
+// The days to Christmas Eve and to New Year by the viewer's own clock, and on 31 December the
+// hours, minutes and seconds to midnight. It writes into its own chip only.
+function countdown(el){
+  const day = 864e5;
+  const paint = () => {
+    const now = new Date(), y = now.getFullYear();
+    const today = new Date(y, now.getMonth(), now.getDate());
+    let eve = new Date(y, 11, 24);
+    if(today > eve) eve = new Date(y + 1, 11, 24);
+    const toEve = Math.round((eve - today) / day);
+    const toNewYear = Math.round((new Date(y + 1, 0, 1) - today) / day);
+    const days = n => n === 1 ? '1 day' : `${n} days`;
+    let words, tick = false;
+    if(now.getMonth() === 11 && now.getDate() === 31){
+      const left = Math.max(0, Math.floor((new Date(y + 1, 0, 1) - now) / 1000));
+      const two = n => String(n).padStart(2, '0');
+      words = left ? `<b>New Year in ${Math.floor(left / 3600)}h ${two(Math.floor(left / 60) % 60)}m ${two(left % 60)}s</b>` : '<b>Happy New Year!</b>';
+      tick = left > 0;
+    } else if(now.getMonth() === 0 && now.getDate() === 1){
+      words = '<b>Happy New Year!</b>';
+    } else if(toEve === 0){
+      words = `<b>It's Christmas Eve!</b> &middot; New Year in ${days(toNewYear)}`;
+    } else if(now.getMonth() === 11 && now.getDate() > 24){
+      words = `<b>Merry Christmas</b> &middot; New Year in ${days(toNewYear)}`;
+    } else {
+      words = `<b>${toEve === 1 ? 'Christmas Eve tomorrow' : `${days(toEve)} to Christmas Eve`}</b> &middot; ${days(toNewYear)} to New Year`;
+    }
+    if(el.innerHTML !== words) el.innerHTML = words;
+    // Every second on New Year's Eve, otherwise once a minute, so a tab left open turns over at midnight.
+    setTimeout(paint, tick ? 1000 - now.getMilliseconds() : 60000 - now.getSeconds() * 1000);
+  };
+  paint();
+}
+
+// A burst of confetti and stars when a new "ready" message arrives, not for the ones already there
+// when the page opened. It goes off in the gutters beside the message, behind every card, and lasts
+// two seconds; nobody who asked for less motion gets it.
+let cheered = null;
+function festiveCheer(messages){
+  if(!FESTIVE) return;
+  const key = m => `${m.t}|${m.kind}|${m.ticket || ''}`;
+  const ready = (messages || []).filter(m => m.kind === 'ready').map(key);
+  if(cheered === null){ cheered = new Set(ready); return; }
+  const fresh = ready.filter(k => !cheered.has(k));
+  fresh.forEach(k => cheered.add(k));
+  if(!fresh.length) return;
+  try { if(matchMedia('(prefers-reduced-motion:reduce)').matches) return; } catch {}
+  const sky = document.querySelector('.festive-sky'), msg = document.querySelector('.msg.ready');
+  if(!sky || !msg) return;
+  const box = msg.getBoundingClientRect(), top = sky.getBoundingClientRect().top;
+  const y = Math.max(20, Math.min(box.top + Math.min(box.height, 160) / 2 - top, innerHeight - top - 40));
+  const colours = ['var(--festive-red)', 'var(--festive-gold)', '#2f9e6b', '#ffffff', '#60a5fa'];
+  const burst = document.createElement('div');
+  burst.className = 'festive-burst';
+  burst.innerHTML = [-1, 1].map(side => Array.from({length: 26}, (_, i) => {
+    const a = (i / 26) * Math.PI * 0.9 - Math.PI * 0.45, far = 70 + (i * 37) % 130;
+    const x = side < 0 ? box.left - 10 : box.right + 10;
+    return `<i class="${i % 4 ? 'bit' : 'star'}" style="left:${x.toFixed(0)}px;top:${y.toFixed(0)}px;`
+      + `--dx:${(side * Math.cos(a) * far).toFixed(0)}px;--dy:${(Math.sin(a) * far - 30).toFixed(0)}px;`
+      + `--r:${(i * 53) % 360}deg;--c:${colours[i % colours.length]};--w:${(i * 7) % 90}ms"></i>`;
+  }).join('')).join('');
+  sky.appendChild(burst);
+  setTimeout(() => burst.remove(), 2600);
 }
 
 // The JSON a board API answers, or a throw that says why there is none: the board's own error when

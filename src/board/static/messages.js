@@ -64,8 +64,9 @@ function render(d){
       ${shots}${videos}${downloads}
       ${m.link ? `<div class="link"><a href="${esc(m.link)}" target="_blank" rel="noopener">${esc(m.link)} &#8599;</a></div>` : ''}
     </div></div>`;
-  }).join('') : '<div class="none">No messages yet.</div>';
+  }).join('') : `<div class="none">${FESTIVE ? 'No messages yet. The sleigh is still loading.' : 'No messages yet.'}</div>`;
   if(html !== lastList){ list.innerHTML = html; lastList = html; }
+  festiveCheer(d.messages);
   renderQueue(d);
   markSeen(d);
 }
@@ -98,7 +99,7 @@ function renderQueue(d){
     const blocked = !c.unposted && c.blocked ? `<div class="qblocked">Blocked since ${esc(clockOf(c.blocked.at))}</div>` : '';
     return `<div class="qi${c.unposted ? ' unposted' : ''}" data-card="${esc(c.id)}"><div class="qhead">${head}</div>${qs}${only}${blocked}
       <div class="qact"><button type="button" data-reply="${esc(c.id)}">Reply</button><button type="button" data-done="${esc(c.id)}">Mark handled</button></div></div>`;
-  }).join('') : '<div class="none">Nothing waiting on you.</div>');
+  }).join('') : `<div class="none">${FESTIVE ? 'Nothing waiting on you. Time for a gingerbread.' : 'Nothing waiting on you.'}</div>`);
   if(html !== lastQueue){ qlist.innerHTML = html; lastQueue = html; }
   qItems = new Map(q.map(c => [c.id, c]));
 }
