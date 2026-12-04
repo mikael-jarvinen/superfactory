@@ -562,6 +562,52 @@ test("a review bot's replies in review threads are not its review of the head", 
   assert.ok(r.stdout.includes("CodeRabbit is rate limited and has not reviewed aaaaaaa; sent without its review"), r.stdout);
 });
 
+// Heads it declines for good: one with too many files, never reviewed, and an incremental review
+// skipped after a rebase dropped the commits it reviewed, which lets the PR go only if it reviewed
+// the PR at some point.
+test("a review bot that declined the head for good lets the PR go, said as a remark", () => {
+  const { run } = gateWorkspace('review_bot = "coderabbitai"\n');
+  const talk = `api repos/${REMOTE}/issues/${N}/comments?per_page=100&page=1`;
+  const summary = (walkthrough: boolean) => ({ stdout: [{ user: { login: "coderabbitai[bot]" },
+    body: `<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n## Review skipped${walkthrough ? "\n<!-- walkthrough_start -->\nWalkthrough\n<!-- walkthrough_end -->" : ""}` }] });
+  const declined = (title: string, over: Routes = {}) => run(green({
+    [`api repos/${REMOTE}/commits/${HEAD}/status`]: { stdout: { statuses: [] } },
+    [`api repos/${REMOTE}/pulls/${N}/reviews?per_page=100&page=1`]: { stdout: [] },
+    [`api repos/${REMOTE}/commits/${HEAD}/check-runs?per_page=100&page=1`]: checkRuns(check("test"), rabbitRun(title, { conclusion: "skipped" })),
+    ...over,
+  }), ["pr-ready", "web", String(N)]);
+
+  let r = declined("Review skipped: 155 files exceed the limit of 150");
+  assert.equal(r.status, 0, r.stdout);
+  assert.match(r.stdout, /CodeRabbit declined aaaaaaa: "Review skipped: 155 files exceed the limit of 150"; it will never review this PR, sent without its review/);
+  assert.ok(!r.calls.includes(talk), "too many files needs no history");
+
+  // incremental review skipped: its walkthrough on the PR is its earlier review, read by author
+  r = declined("Incremental review skipped", { [talk]: summary(true) });
+  assert.equal(r.status, 0, r.stdout);
+  assert.match(r.stdout, /CodeRabbit declined aaaaaaa: "Incremental review skipped"; it reviewed this PR before and does not re-review, sent without its review/);
+  // with no review of the PR, it is refused as any skip is
+  r = declined("Incremental review skipped", { [talk]: summary(false) });
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /CodeRabbit has not reviewed aaaaaaa: its check here says "Incremental review skipped"/);
+  r = declined("Incremental review skipped");
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /COULD NOT READ the comments of #7/);
+
+  // any other skip still refuses, even on a PR it reviewed before
+  r = declined("Review skipped", { [talk]: summary(true) });
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /CodeRabbit has not reviewed aaaaaaa: its check here says "Review skipped"/);
+  assert.doesNotMatch(r.stdout, /declined/);
+
+  // and its unresolved threads still block
+  r = declined("Review skipped: 155 files exceed the limit of 150", {
+    "api graphql": { stdout: { data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [{ isResolved: false, path: "src/a.ts", line: 3 }] } } } } } },
+  });
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /unresolved review threads: src\/a.ts:3/);
+});
+
 // After a rebase CodeRabbit says "Already reviewed the last commit", finishes its check-run green,
 // and sets no status and no review object.
 test("a review bot's own finished check-run at the head counts as its review", () => {
