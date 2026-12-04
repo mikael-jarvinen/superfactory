@@ -78,8 +78,10 @@ export const REVIEWED_RUN = /^(finished|review completed)$/i;
 // Heads it declines for good. Too many files is never reviewed. An incremental review is skipped
 // when a rebase dropped the commits it reviewed, and it "does not re-review already reviewed
 // commits", so that one lets the PR go only if it reviewed the PR at some point.
-const TOO_MANY_FILES = /files exceed the limit/i;
-const INCREMENTAL_SKIPPED = /incremental review skipped/i;
+export const TOO_MANY_FILES = /files exceed the limit/i;
+export const INCREMENTAL_SKIPPED = /incremental review skipped/i;
+export const declinedRemark = (bot: string, short: string, said: string) =>
+  `${bot} declined ${short}: "${said}"; ${TOO_MANY_FILES.test(said) ? "it will never review this PR" : "it reviewed this PR before and does not re-review"}, sent without its review`;
 
 export function ready(ws: Workspace, repo: Repo, n: number): Verdict {
   const pr = prView(repo, n);
@@ -252,9 +254,9 @@ export function ready(ws: Workspace, repo: Repo, n: number): Verdict {
           if (limited) remarks.push(`${bot.status} is rate limited and has not reviewed ${short}; sent without its review`);
           else if (earlier.unreadable) fail(`COULD NOT READ ${earlier.unreadable} -- cannot say whether ${bot.status} reviewed an earlier head of #${n}`, "unreadable");
           else if (earlier.sha) remarks.push(`${bot.status} reviewed an earlier head, ${earlier.sha.slice(0, 7)}, not ${short}; later versions go without its review`);
-          else if (TOO_MANY_FILES.test(said)) remarks.push(`${bot.status} declined ${short}: "${said}"; it will never review this PR, sent without its review`);
+          else if (TOO_MANY_FILES.test(said)) remarks.push(declinedRemark(bot.status, short, said));
           else if (prior === undefined) fail(`COULD NOT READ the comments of #${n} -- cannot say whether ${bot.status} ever reviewed it`, "unreadable");
-          else if (prior) remarks.push(`${bot.status} declined ${short}: "${said}"; it reviewed this PR before and does not re-review, sent without its review`);
+          else if (prior) remarks.push(declinedRemark(bot.status, short, said));
           else if (skipped) failures.push({ text: `${bot.status} has not reviewed ${short}: ${skipped} -- ${ask}`, kind: "fatal", trigger: bot.trigger });
           else if (!st && age < graceS()) fail(`${bot.status} has posted nothing at ${short} yet, ${age}s after its first check -- waiting up to ${graceS()}s`, "waits");
           else if (st) fail(`${bot.status} has not reviewed ${short}: its status here says "${desc}" -- ${ask}`);
@@ -358,7 +360,7 @@ function earlierReview(repo: Repo, n: number, botLogin: string, head: string, rs
 // Whether the review bot ever reviewed PR #n, on any head, by author: a review with a body, an
 // inline comment, or its walkthrough, which it writes into its summary comment only by reviewing.
 // undefined when a read fails.
-function reviewedPr(repo: Repo, n: number, botLogin: string, rs: Review[]): boolean | undefined {
+export function reviewedPr(repo: Repo, n: number, botLogin: string, rs: Review[]): boolean | undefined {
   const mine = (login: string | undefined) => (login ?? "").replace(/\[bot\]$/, "") === botLogin;
   if (rs.some((r) => mine(r.user?.login) && !!r.body?.trim())) return true;
   const inline = reviewComments(repo, n);

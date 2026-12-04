@@ -1059,8 +1059,9 @@ function cmdPrWaitCoderabbit(ws: Workspace, argv: string[]) {
   const { p } = args("pr-wait-coderabbit", argv, {}, [2, 2]);
   const repo = resolveRepo(ws, p[0] as string);
   const n = prNumber(p[1] as string);
-  const head = waitForBotReview(ws, repo, n);
-  console.log(`REVIEWED -- ${ws.config.gate.reviewBot || "no review bot is configured"}${ws.config.gate.reviewBot ? ` reviewed ${repo.remote}#${n} at ${head}` : ""}`);
+  const b = waitForBotReview(ws, repo, n);
+  if (b.declined) console.log(`DECLINED -- ${b.text}`);
+  else console.log(`REVIEWED -- ${ws.config.gate.reviewBot || "no review bot is configured"}${ws.config.gate.reviewBot ? ` reviewed ${repo.remote}#${n} at ${b.head}` : ""}`);
 }
 
 function cmdPrWait(ws: Workspace, argv: string[]) {

@@ -63,7 +63,7 @@ export function openForReview(ws: Workspace, ticket: string, out: (line: string)
   for (const x of open) {
     let head: string;
     try {
-      head = waitForBotReview(ws, resolveRepo(ws, x.remote), x.n, out);
+      head = waitForBotReview(ws, resolveRepo(ws, x.remote), x.n, out).head;
     } catch (e) {
       if (!(e instanceof FactoryError)) throw e;
       throw new FactoryError(`pr-open-for-review: REFUSED -- nothing opened, ${ticket} stays ${rec.state}: ${e.message}`, e.code);
