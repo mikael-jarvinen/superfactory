@@ -153,6 +153,9 @@ export interface ReviewComment {
 // Every inline review comment on a PR.
 export const reviewComments = (repo: Repo, n: number) => allPages<ReviewComment>(`repos/${repo.remote}/pulls/${n}/comments`);
 
+// Every comment in a PR's conversation, outside review threads.
+export const issueComments = (repo: Repo, n: number) => allPages<{ user: { login: string } | null; body?: string }>(`repos/${repo.remote}/issues/${n}/comments`);
+
 // The PR's commits, oldest first. A force-push drops the commits it replaced.
 export const prCommits = (repo: Repo, n: number) => allPages<{ sha: string }>(`repos/${repo.remote}/pulls/${n}/commits`);
 
