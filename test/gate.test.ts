@@ -1133,6 +1133,58 @@ test("pr-wait-coderabbit asks for the review of the head and waits it out, rate 
   assert.match(r.stdout, /CodeRabbit is rate limited and has not reviewed aaaaaaa; sent without its review/);
 });
 
+// A head CodeRabbit declines for good is not waited on, by pr-wait-coderabbit or by
+// pr-open-for-review: asking again brings nothing. pr-ready reads the same declines.
+test("pr-wait-coderabbit and pr-open-for-review go on, said, when the review bot declined the head for good", () => {
+  const { ws, run } = gateWorkspace('review_bot = "coderabbitai"\n');
+  const talk = `api repos/${REMOTE}/issues/${N}/comments?per_page=100&page=1`;
+  const summary = (walkthrough: boolean) => ({ stdout: [{ user: { login: "coderabbitai[bot]" },
+    body: `<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n## Review skipped${walkthrough ? "\n<!-- walkthrough_start -->\nWalkthrough\n<!-- walkthrough_end -->" : ""}` }] });
+  const declined = (title: string, over: Routes = {}) => green({
+    [`api repos/${REMOTE}/commits/${HEAD}/status`]: { stdout: { statuses: [] } },
+    [`api repos/${REMOTE}/pulls/${N}/reviews?per_page=100&page=1`]: { stdout: [] },
+    [`api repos/${REMOTE}/commits/${HEAD}/check-runs?per_page=100&page=1`]: checkRuns(check("test"), rabbitRun(title, { conclusion: "skipped" })),
+    ...asking([]),
+    ...over,
+  });
+  const waitCr = (r: Routes) => run(r, ["pr-wait-coderabbit", "web", String(N)], { FACTORY_REVIEW_POLL: "0", FACTORY_REVIEW_WAIT_LIMIT: "0" });
+  const posts = (calls: string[]) => calls.filter((c) => c.startsWith(`pr comment ${N}`)).length;
+
+  let r = waitCr(declined("Review skipped: 155 files exceed the limit of 150"));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^DECLINED -- CodeRabbit declined aaaaaaa: "Review skipped: 155 files exceed the limit of 150"; it will never review this PR, sent without its review$/m);
+  assert.equal(posts(r.calls), 0, "nothing asked");
+  assert.ok(!r.calls.includes(talk), "too many files needs no history");
+
+  // incremental review skipped: its walkthrough on the PR is its earlier review, read by author
+  r = waitCr(declined("Incremental review skipped", { [talk]: summary(true) }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^DECLINED -- CodeRabbit declined aaaaaaa: "Incremental review skipped"; it reviewed this PR before and does not re-review, sent without its review$/m);
+  assert.equal(posts(r.calls), 0);
+  // with no review of the PR, it is asked and waited on as any skip is
+  r = waitCr(declined("Incremental review skipped", { [talk]: summary(false) }));
+  assert.equal(r.status, 3, r.stderr);
+  assert.equal(posts(r.calls), 1, "asked for its review");
+  assert.match(r.stderr, /still waiting after \d+s: CodeRabbit has not reviewed aaaaaaa/);
+  // a history it cannot read is retried, never a pass
+  r = run(declined("Incremental review skipped", { [talk]: { status: 1, stderr: "HTTP 502" } }), ["pr-wait-coderabbit", "web", String(N)], { FACTORY_REVIEW_POLL: "0", FACTORY_WAIT_RETRIES: "0" });
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /cannot read the comments of #7/);
+
+  // any other skip is still asked and waited on, even on a PR it reviewed before
+  r = waitCr(declined("Review skipped", { [talk]: summary(true) }));
+  assert.equal(r.status, 3, r.stderr);
+  assert.equal(posts(r.calls), 1);
+  assert.doesNotMatch(r.stdout + r.stderr, /declined/);
+
+  // pr-open-for-review opens it, and says why it went without the review
+  assert.equal(factory(ws, ["state", "WEB-1", "your-review", "--reviewed", HEAD]).status, 0);
+  r = run(declined("Review skipped: 155 files exceed the limit of 150"), ["pr-open-for-review", "WEB-1"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout + r.stderr, /acme\/web#7: CodeRabbit declined aaaaaaa: "Review skipped: 155 files exceed the limit of 150"/);
+  assert.deepEqual(r.calls.filter((c) => c.startsWith("pr ready")), [`pr ready ${N} --repo ${REMOTE}`]);
+});
+
 test("pr-wait-coderabbit with no review bot configured has nothing to wait for", () => {
   const { run } = gateWorkspace();
   const r = run(green(), ["pr-wait-coderabbit", "web", String(N)]);

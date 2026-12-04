@@ -4,7 +4,8 @@
 //
 // What reaches the human may go without the bot's review (pr-ready, pr-wait and pr-send), but
 // nothing opens for colleagues until it has reviewed the head, so its findings never land on a PR
-// colleagues are already reading.
+// colleagues are already reading. A head it declines for good, as pr-ready reads it, opens with that
+// said: too many files, or an incremental review skipped on a PR it reviewed before.
 //
 // So this asks: "@coderabbitai review", and "@coderabbitai full review" when the incremental one
 // brings nothing within the gate's grace (it reviews only commits since its last review). A rate
@@ -16,7 +17,7 @@ import type { Repo } from "../config.js";
 import type { Workspace } from "../workspace.js";
 import { FactoryError, sleep } from "../util.js";
 import { type CheckRun, checkRuns, conversation, gh, holdAsk, prView, reviews, statuses, Unreadable } from "./github.js";
-import { graceS, NOT_A_REVIEW, RATE_LIMITED, REVIEWED_RUN, reviewBotOf } from "./ready.js";
+import { declinedRemark, graceS, INCREMENTAL_SKIPPED, NOT_A_REVIEW, RATE_LIMITED, REVIEWED_RUN, reviewBotOf, reviewedPr, TOO_MANY_FILES } from "./ready.js";
 import { seconds } from "./send.js";
 
 export interface BotReview {
@@ -29,6 +30,8 @@ export interface BotReview {
   post?: string;
   // waiting cannot clear it
   fatal?: boolean;
+  // it declined this head for good, so it goes without the bot's review: said, never silent
+  declined?: boolean;
 }
 
 // One read of where the bot stands at the PR's head. Throws Unreadable when a read fails.
@@ -62,6 +65,14 @@ export function botReview(ws: Workspace, repo: Repo, n: number): BotReview {
   if (rs === undefined) throw new Unreadable(`cannot read the reviews of #${n}`);
   if (rs.some((r) => (r.user?.login ?? "").replace(/\[bot\]$/, "") === login && r.commit_id === head && !!r.body?.trim()))
     return { head, reviewed: true, text: `${bot.status} reviewed ${short}` };
+  // Declined for good, as pr-ready reads it: asking again brings nothing.
+  const said = st ? desc : run?.status === "completed" ? (run.output?.title ?? "") : "";
+  if (TOO_MANY_FILES.test(said)) return { head, reviewed: true, declined: true, text: declinedRemark(bot.status, short, said) };
+  if (INCREMENTAL_SKIPPED.test(said)) {
+    const ever = reviewedPr(repo, n, login, rs);
+    if (ever === undefined) throw new Unreadable(`cannot read the comments of #${n}, to say whether ${bot.status} ever reviewed it`);
+    if (ever) return { head, reviewed: true, declined: true, text: declinedRemark(bot.status, short, said) };
+  }
 
   if (!bot.trigger) return { head, reviewed: false, fatal: true, text: `${bot.status} has not reviewed ${short} -- ${bot.ask}` };
   const talk = conversation(repo, n, head, login);
@@ -99,10 +110,11 @@ export function botReview(ws: Workspace, repo: Repo, n: number): BotReview {
   return { head, reviewed: false, fatal: true, text: `${bot.status} was asked for "${bot.trigger}" at ${short} ${asked}s ago and has not reviewed it` };
 }
 
-// Asks and waits until the bot has reviewed the head, and returns that head. Throws a FactoryError
+// Asks and waits until the bot has reviewed the head, or declined it for good, and returns where it
+// stands. Throws a FactoryError
 // naming what is left: exit 1 when waiting cannot clear it, 2 when the reads keep failing, 3 at the
 // limit.
-export function waitForBotReview(ws: Workspace, repo: Repo, n: number, err: (line: string) => void = console.error): string {
+export function waitForBotReview(ws: Workspace, repo: Repo, n: number, err: (line: string) => void = console.error): BotReview {
   const limit = seconds("FACTORY_REVIEW_WAIT_LIMIT", 7200);
   const poll = seconds("FACTORY_REVIEW_POLL", 120);
   const retries = seconds("FACTORY_WAIT_RETRIES", 5);
@@ -115,7 +127,8 @@ export function waitForBotReview(ws: Workspace, repo: Repo, n: number, err: (lin
     try {
       const b = botReview(ws, repo, n);
       misses = 0;
-      if (b.reviewed) return b.head;
+      if (b.declined) err(`${where}: ${b.text}`);
+      if (b.reviewed) return b;
       if (b.fatal) throw new FactoryError(`${where}: ${b.text}`, 1);
       if (b.post) {
         const r = gh("pr", "comment", String(n), "--repo", repo.remote, "--body", b.post);
