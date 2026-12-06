@@ -789,3 +789,144 @@ test("Antigravity brain subagent transcripts are included and deduped against pa
   const farAll = remoteUsage.readOn("far", "*");
   assert.equal(farAll.flatMap((x) => x.calls).reduce((s, c) => s + c.tokens.output, 0), 50 + 12 + 8 + 30, "account includes standalone remote brain transcript, deduped");
 });
+
+test("Claude transcripts never adopt Antigravity brain subagents, and warm remote polls do not re-read unchanged files", async () => {
+  const claudeCfg = tempDir("sf-mixed-claude-");
+  const agyHome = tempDir("sf-mixed-agy-");
+  const agyBrain = tempDir("sf-mixed-brain-");
+  const prevClaude = process.env.CLAUDE_CONFIG_DIR;
+  const prevHome = process.env.SF_AGY_HOME;
+  const prevBrain = process.env.SF_AGY_BRAIN;
+  process.env.CLAUDE_CONFIG_DIR = claudeCfg;
+  process.env.SF_AGY_HOME = agyHome;
+  process.env.SF_AGY_BRAIN = agyBrain;
+  after(() => {
+    if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prevClaude;
+    if (prevHome === undefined) delete process.env.SF_AGY_HOME; else process.env.SF_AGY_HOME = prevHome;
+    if (prevBrain === undefined) delete process.env.SF_AGY_BRAIN; else process.env.SF_AGY_BRAIN = prevBrain;
+  });
+
+  const dir = tempWorkspace(GROUPED);
+  const ws = openWorkspace(dir);
+  ev(ws, "2026-11-02T10:00:00Z", "LOCAL-cl", null, "building", "otto");
+  ev(ws, "2026-11-02T14:00:00Z", "LOCAL-cl", "building", "done", "otto");
+  rec(ws, "LOCAL-cl", "done", "otto", "2026-11-02T14:00:00+00:00");
+
+  const claudeSid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const agyParentSid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const agySubSid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const agyLateSubSid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+
+  const writeBrain = (root: string, cid: string, lines: Record<string, unknown>[]) => {
+    const d = join(root, cid, ".system_generated", "logs");
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, "transcript.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  };
+
+  // Local mixed host: Claude session quotes an Antigravity subagent's "<uuid>:call_1" string
+  const claudeProj = join(claudeCfg, "projects", join(dir, "assistants").replace(/[^A-Za-z0-9]/g, "-"));
+  mkdirSync(claudeProj, { recursive: true });
+  writeFileSync(join(claudeProj, `${claudeSid}.jsonl`), [
+    JSON.stringify({ type: "agent-name", agentName: "otto" }),
+    JSON.stringify({ type: "assistant", timestamp: "2026-11-02T11:00:00Z", message: { id: "m1", model: "claude-opus-4-7", content: [{ type: "text", text: `{"toolCallId":"${agySubSid}:call_1"}` }], usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }),
+  ].join("\n") + "\n");
+  writeBrain(agyBrain, agySubSid, [
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-02T11:10:00Z", model: "gemini-4-hydrogen-medium", input_tokens: 9000, output_tokens: 900 },
+  ]);
+
+  const localUsage = new TranscriptUsage();
+  const r = report(ws, localUsage, NOW);
+  assert.deepEqual(
+    r.items.find((i) => i.ticket === "LOCAL-cl")!.states["building"]!.tokens,
+    { input: 100, output: 10, cache_read: 0, cache_write: 0 },
+    "Claude session must not adopt Antigravity brain subagent tokens",
+  );
+
+  // Remote mixed host: verify BOTH non-adoption by Claude AND zero file opens on unchanged warm polls
+  const farCwd = "/far/mixed";
+  const farKey = farCwd.replace(/[^A-Za-z0-9]/g, "-");
+  const farClaudeProj = join(claudeCfg, "projects", farKey);
+  const farAgyProj = join(agyHome, "projects", farKey);
+  mkdirSync(farClaudeProj, { recursive: true });
+  mkdirSync(farAgyProj, { recursive: true });
+  const farClaudeFile = join(farClaudeProj, `${claudeSid}.jsonl`);
+  const farAgyFile = join(farAgyProj, `${agyParentSid}.jsonl`);
+  writeFileSync(farClaudeFile, [
+    JSON.stringify({ type: "agent-name", agentName: "claudia" }),
+    JSON.stringify({ type: "assistant", timestamp: "2026-11-02T11:00:00Z", message: { id: "mc1", model: "claude-opus-4-7", content: [{ type: "text", text: `{"toolCallId":"${agySubSid}:call_1"}` }], usage: { input_tokens: 50, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }),
+  ].join("\n") + "\n");
+  writeFileSync(farAgyFile, [
+    JSON.stringify({ type: "agent-name", agentName: "rae", sessionId: agyParentSid }),
+    JSON.stringify({ type: "assistant", message: { id: `${agyParentSid}:1`, role: "assistant", model: "gemini-4-neon", content: [{ type: "tool_use", id: `${agySubSid}:call_1`, name: "read_file", input: {} }] }, timestamp: "2026-11-02T11:00:00Z" }),
+    JSON.stringify({ type: "turn-end", model: "gemini-4-neon", usage: { inputTokens: 200, outputTokens: 20, cachedReadTokens: 0, cachedWriteTokens: 0 }, timestamp: "2026-11-02T11:05:00Z" }),
+  ].join("\n") + "\n");
+  writeBrain(agyBrain, agyParentSid, [
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-02T11:05:00Z", model: "gemini-4-neon-high", input_tokens: 200, output_tokens: 20 },
+  ]);
+
+  const openedPerPoll: string[][] = [];
+  const countingRunner: Runner = (script) =>
+    new Promise((resolve, reject) => {
+      const hook = `
+import builtins as _b, json as _j, sys as _s
+_orig_open = _b.open
+_opened = []
+def _track_open(path, *a, **kw):
+    _opened.append(str(path))
+    return _orig_open(path, *a, **kw)
+_b.open = _track_open
+`;
+      const epilogue = `\n_s.stderr.write("OPENED:" + _j.dumps(_opened) + "\\n")\n`;
+      const p = spawn("python3", ["-"], { env: { ...process.env, CLAUDE_CONFIG_DIR: claudeCfg, SF_AGY_HOME: agyHome, SF_AGY_BRAIN: agyBrain } });
+      let out = "";
+      let err = "";
+      p.stdout.on("data", (ch: Buffer) => (out += ch.toString("utf8")));
+      p.stderr.on("data", (ch: Buffer) => (err += ch.toString("utf8")));
+      p.on("close", (code) => {
+        if (code !== 0) return reject(new Error(`python3 exited ${code}: ${err}`));
+        const line = err.split("\n").find((l) => l.startsWith("OPENED:"));
+        openedPerPoll.push(line ? (JSON.parse(line.slice("OPENED:".length)) as string[]) : []);
+        resolve(out);
+      });
+      p.stdin.end(hook + script + epilogue);
+    });
+
+  const remoteUsage = new TranscriptUsage();
+  const since = Date.parse("2026-11-01T00:00:00Z");
+
+  // Poll 1 (cold): both cwds and all queried together -> each file opened at most once, Claude never adopts agySubSid
+  await remoteUsage.refresh("far", [farCwd], since, countingRunner, since);
+  const reads = remoteUsage.readOn("far", farCwd);
+  assert.deepEqual(
+    reads.filter((x) => x.agent === "claudia").flatMap((x) => x.calls).reduce((s, c) => s + c.tokens.output, 0),
+    5,
+    "remote Claude session must not adopt Antigravity brain subagent",
+  );
+  assert.deepEqual(
+    reads.filter((x) => x.agent === "rae").flatMap((x) => x.calls).reduce((s, c) => s + c.tokens.output, 0),
+    20 + 900,
+    "remote Antigravity session includes its own brain subagent",
+  );
+  const poll1Counts = openedPerPoll[0]!.reduce<Record<string, number>>((m, p) => ((m[p] = (m[p] ?? 0) + 1), m), {});
+  assert.equal(poll1Counts[farClaudeFile], 1, "Claude transcript opened once across cwds+all on cold poll");
+  assert.equal(poll1Counts[farAgyFile], 1, "Antigravity parent transcript opened once across cwds+all on cold poll");
+
+  // Poll 2 (warm, nothing changed): ZERO files opened!
+  await remoteUsage.refresh("far", [farCwd], since, countingRunner, since);
+  assert.deepEqual(openedPerPoll[1], [], "warm poll with unchanged files must open zero transcripts");
+
+  // Poll 3 (parent appends a new subagent): ONLY grown parent and new subagent are opened!
+  writeBrain(agyBrain, agyLateSubSid, [
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-02T11:30:00Z", model: "gemini-4-hydrogen-medium", input_tokens: 300, output_tokens: 33 },
+  ]);
+  const prevParent = readFileSync(farAgyFile, "utf8");
+  writeFileSync(farAgyFile, prevParent + JSON.stringify({ type: "assistant", message: { id: `${agyParentSid}:2`, role: "assistant", model: "gemini-4-neon", content: [{ type: "tool_use", id: `${agyLateSubSid}:call_2`, name: "read_file", input: {} }] }, timestamp: "2026-11-02T11:29:00Z" }) + "\n");
+  await remoteUsage.refresh("far", [farCwd], since, countingRunner, since);
+  assert.equal(openedPerPoll[2]!.includes(farClaudeFile), false, "unchanged Claude file not opened on incremental poll");
+  assert.equal(openedPerPoll[2]!.includes(farAgyFile), true, "grown parent file opened incrementally");
+  assert.equal(
+    remoteUsage.readOn("far", farCwd).filter((x) => x.agent === "rae").flatMap((x) => x.calls).reduce((s, c) => s + c.tokens.output, 0),
+    20 + 900 + 33,
+    "newly spawned subagent discovered incrementally without re-reading unchanged files",
+  );
+});

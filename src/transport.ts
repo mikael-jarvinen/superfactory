@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSyn
 import { join } from "node:path";
 import type { Agent, BackendName, Repo } from "./config.js";
 import type { Session } from "./fleet.js";
-import type { Phase } from "./launch.js";
+import type { LaunchOverrides, Phase } from "./launch.js";
 import { instant } from "./backends/claude.js";
 import { backend } from "./backends/index.js";
 import { remote, Unreachable } from "./remote.js";
@@ -27,9 +27,8 @@ export interface StartRequest {
   phase: Phase;
   args: (appendixPath: string | null) => string[];
   env: NodeJS.ProcessEnv;
-  // Per-launch overrides of the agent/role default model and effort.
-  model?: string;
-  effort?: string;
+  // Per-launch overrides of the agent/role defaults (model, effort, ...).
+  overrides?: LaunchOverrides;
   // How long the start may take, for a caller with a deadline (the hook's wake).
   timeoutMs?: number;
 }

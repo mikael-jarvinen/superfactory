@@ -192,8 +192,7 @@ export function remote(h: Host): Transport {
     // The appendix goes as text, and the daemon writes it and renders the command line there.
     start(req) {
       const body: Record<string, unknown> = { cwd: req.cwd, prompt: req.prompt, appendix: req.appendix, phase: req.phase ?? null };
-      if (req.model) body.model = req.model;
-      if (req.effort) body.effort = req.effort;
+      for (const [k, v] of Object.entries(req.overrides ?? {})) if (v !== undefined) body[k] = v;
       const r = callSync(h, "POST", agentPath(req.agent.name, "start"), body,
         req.timeoutMs ? Math.max(1_000, Math.min(60_000, req.timeoutMs - CHILD_SLACK_MS)) : 60_000);
       return typeof r.body.id === "string" ? r.body.id : "?";

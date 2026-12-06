@@ -219,3 +219,39 @@ test("an unknown role with a repo: appendix item gets only the role's problem", 
   const got = problems(TOML.replace('name = "rae"\nrole = "reviewer"', 'name = "rae"\nrole = "reviwer"\nappendix = ["repo:AGENTS.md"]'));
   assert.deepEqual(got.filter((p) => p.startsWith("agents[3]")).map((p) => p.split(":")[0]), ["agents[3].role"]);
 });
+
+test("autocompact is validated for Antigravity agents and roles at config load", () => {
+  // Invalid autocompact on an Antigravity agent
+  for (const bad of ["200kb", "auto", "0"]) {
+    assert.deepEqual(
+      problems(TOML.replace('name = "rae"\nrole = "reviewer"', `name = "rae"\nrole = "reviewer"\nbackend = "antigravity"\nautocompact = "${bad}"`)),
+      [`agents[3].autocompact: must be a positive token count like 200k or 1M, got "${bad}"`],
+    );
+  }
+  // Valid autocompact values pass
+  for (const ok of ["200k", "1M", "250000", "1.5m"]) {
+    assert.deepEqual(
+      problems(TOML.replace('name = "rae"\nrole = "reviewer"', `name = "rae"\nrole = "reviewer"\nbackend = "antigravity"\nautocompact = "${ok}"`)),
+      [],
+    );
+  }
+  // Invalid autocompact on an Antigravity role is reported once on the role (not duplicated on its agent)
+  const agyRoleBad = TOML.replace('[roles.reviewer]\n', '[roles.reviewer]\nbackend = "antigravity"\n').replace('[roles.reviewer]\nbackend = "antigravity"\ncwd = "reviewers"\nmodel = "opus"\neffort = "high"\nautocompact = "1M"', '[roles.reviewer]\nbackend = "antigravity"\ncwd = "reviewers"\nmodel = "opus"\neffort = "high"\nautocompact = "auto"');
+  assert.deepEqual(problems(agyRoleBad), ['roles.reviewer.autocompact: must be a positive token count like 200k or 1M, got "auto"']);
+
+  // Invalid autocompact on a Claude-default role inherited by an Antigravity agent is caught on the agent
+  const claudeRoleBad = TOML.replace(
+    '[roles.reviewer]\ncwd = "reviewers"\nmodel = "opus"\neffort = "high"\nautocompact = "1M"',
+    '[roles.reviewer]\ncwd = "reviewers"\nmodel = "opus"\neffort = "high"\nautocompact = "200kb"',
+  );
+  assert.deepEqual(problems(claudeRoleBad), [], "Claude-only role keeps its own autocompact string");
+  assert.deepEqual(
+    problems(claudeRoleBad.replace('name = "rae"\nrole = "reviewer"', 'name = "rae"\nrole = "reviewer"\nbackend = "antigravity"')),
+    ['agents[3].autocompact: roles.reviewer.autocompact must be a positive token count like 200k or 1M for Antigravity, got "200kb"'],
+  );
+  // Overriding with a valid autocompact on the Antigravity agent clears the inherited role error
+  assert.deepEqual(
+    problems(claudeRoleBad.replace('name = "rae"\nrole = "reviewer"', 'name = "rae"\nrole = "reviewer"\nbackend = "antigravity"\nautocompact = "400k"')),
+    [],
+  );
+});

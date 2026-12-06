@@ -8,10 +8,13 @@ import { AcpError, AcpPeer, PROTOCOL_VERSION } from "./acp.js";
 import { agyBin, agySettingsFile, type AgyState, enqueue, FIRST_PROMPT, inbox, inboxDir, scopeUnit, sessionCgroup, sessionDir, transcriptFile, validId, writeJson } from "./agy-store.js";
 import { agyHookMissing, BUILTIN_MCP_ENV, claudeCall, HOOK_LOG_ENV, hookDecisions, INTERNAL_TOOLS, loadRules, MCP_ENV, PROJECT_ENV, type Rules, ruling, RULES_ENV } from "./agy-guard.js";
 import { permissionOutcome, readOnly } from "./read-only.js";
+import { parseAutocompact } from "../config.js";
 import { EVENT_WORDS, idleText, wordsForTool, writeStatus } from "../hooks/status.js";
 import { idleWorkFor } from "../idle.js";
 import { cgroupProcs, killAllAsync, killTreeAsync, ownCgroup, processStart, stampString } from "../stacks/process.js";
 import { openWorkspace, type Workspace } from "../workspace.js";
+
+export { parseAutocompact };
 
 const CLI = fileURLToPath(new URL("../cli.js", import.meta.url));
 
@@ -32,16 +35,6 @@ export interface SupervisorSpec {
   load?: string;
   // the agent's rendered settings, whose rules agy's calls are held to; without it only read-only calls pass
   settings?: string;
-}
-
-// Parses a token count like "200k", "400k", "600k", "1M", or "250000" into a positive integer.
-export function parseAutocompact(raw: string | undefined): number | null {
-  if (typeof raw !== "string") return null;
-  const m = /^\s*(\d+(?:\.\d+)?)\s*([km])?\s*$/i.exec(raw);
-  if (!m) return null;
-  const mult = m[2]?.toLowerCase() === "m" ? 1_000_000 : m[2]?.toLowerCase() === "k" ? 1_000 : 1;
-  const n = Math.round(Number(m[1]) * mult);
-  return Number.isFinite(n) && n > 0 ? n : null;
 }
 
 // Fallback context token estimate from ACP's session/prompt usage object when no usage_update arrived.

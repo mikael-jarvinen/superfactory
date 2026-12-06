@@ -28,7 +28,7 @@
 // in the background, and a report counts what was read by then. Until a host's first read, or when
 // it fails, that host's agents are left out, and the report says why (hosts).
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { agentNameOf } from "../agent-name.js";
 import { agyAnalyticsEnabled, agyBrainDir, agyBrainTranscript } from "../backends/agy-store.js";
 import { type Agent, BACKENDS } from "../config.js";
@@ -38,7 +38,7 @@ import { backend, backendFor } from "../backends/index.js";
 import { realpathLoose } from "../util.js";
 import type { Workspace } from "../workspace.js";
 import { worktreePath } from "../worktree.js";
-import { parseReply, probeFor, type RemoteRead, type Runner, sshRunner } from "./remote-transcripts.js";
+import { parseReply, probeFor, type RemoteLinkState, type RemoteRead, type Runner, sshRunner } from "./remote-transcripts.js";
 
 export interface Tokens {
   input: number;
@@ -158,6 +158,8 @@ const SUB_CALL_RE = /"(?:id|toolCallId|tool_use_id)"\s*:\s*"([0-9a-f]{8}-[0-9a-f
 const CREATED_SUB_RE = /Created the following subagent:\s*\{\s*"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/gi;
 const BRAIN_PATH_RE = /[/\\]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[/\\]\.system_generated[/\\]logs[/\\]transcript\.jsonl$/i;
 
+const EMPTY_SET: ReadonlySet<string> = new Set();
+
 const fresh = (path: string, since: number) => {
   try {
     return statSync(path).mtimeMs >= since;
@@ -165,6 +167,52 @@ const fresh = (path: string, since: number) => {
     return false;
   }
 };
+
+function isUnder(dir: string, root: string): boolean {
+  const rel = relative(realpathLoose(root), realpathLoose(dir));
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+// Reads complete newline-terminated lines added to `path` after `state.offset`, resetting if the
+// file shrank. Used by both transcript reading and Antigravity brain link scanning.
+function readLinesIncremental(
+  path: string,
+  state: { offset: number },
+  onReset: () => void,
+  onLine: (line: Buffer) => void,
+  knownSize?: number,
+): void {
+  let fd: number | undefined;
+  try {
+    const size = knownSize ?? statSync(path).size;
+    if (size < state.offset) {
+      state.offset = 0;
+      onReset();
+    }
+    if (size === state.offset) return;
+    fd = openSync(path, "r");
+    let pos = state.offset;
+    let carry = Buffer.alloc(0);
+    while (pos < size) {
+      const buf = Buffer.alloc(Math.min(CHUNK, size - pos));
+      const n = readSync(fd, buf, 0, buf.length, pos);
+      if (n <= 0) break;
+      pos += n;
+      const data = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
+      let start = 0;
+      for (let nl = data.indexOf(0x0a); nl >= 0; nl = data.indexOf(0x0a, start)) {
+        onLine(data.subarray(start, nl));
+        start = nl + 1;
+      }
+      state.offset += start;
+      carry = data.subarray(start);
+    }
+  } catch {
+    // a file that vanished or cannot be read keeps what it had
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
 
 // Every transcript is read incrementally, as one runs to tens of megabytes, and only its assistant
 // calls and its session name are kept. An API call's usage is repeated on every content block it
@@ -191,7 +239,7 @@ export class TranscriptUsage {
   // A subagent's transcript, under <session>/subagents/ (Claude) or brain/<child>/ (Antigravity),
   // is its session's. A transcript last written before `since` holds no call any item could own,
   // and is not read at all.
-  read(dir: string, since = -Infinity): Read[] {
+  read(dir: string, since = -Infinity, sharedParentIds?: Set<string>): Read[] {
     const out: Read[] = [];
     let names: string[];
     try {
@@ -199,12 +247,13 @@ export class TranscriptUsage {
     } catch {
       return out;
     }
-    const agyOn = agyAnalyticsEnabled();
-    let parentIds: Set<string> | null = null;
+    const isAgyDir = agyAnalyticsEnabled() && isUnder(dir, backend("antigravity").transcriptsDir());
+    const hasBrain = isAgyDir && existsSync(agyBrainDir());
+    let parentIds: Set<string> | null = sharedParentIds ?? null;
     for (const f of names) {
       if (!f.endsWith(".jsonl") || !fresh(join(dir, f), since)) continue;
       const sid = f.slice(0, -".jsonl".length);
-      const main = this.readOne(join(dir, f));
+      const main = this.readOne(join(dir, f), undefined, isAgyDir);
       out.push({ file: join(dir, f), agent: main.agent, calls: main.calls, hits: main.hits });
       const sub = join(dir, sid, "subagents");
       let subs: string[] = [];
@@ -217,7 +266,7 @@ export class TranscriptUsage {
         const one = this.readOne(join(sub, s));
         out.push({ file: join(sub, s), agent: main.agent, calls: one.calls, hits: one.hits });
       }
-      if (agyOn && UUID_RE.test(sid)) {
+      if (hasBrain && UUID_RE.test(sid)) {
         parentIds ??= this.agyProjectSessionIds();
         for (const childId of this.agySubagentIds(sid, main, parentIds)) {
           const bp = agyBrainTranscript(childId);
@@ -250,6 +299,8 @@ export class TranscriptUsage {
   account(since: number): Read[] {
     const out: Read[] = [];
     const agyOn = agyAnalyticsEnabled();
+    const hasBrain = agyOn && existsSync(agyBrainDir());
+    const parentIds = hasBrain ? this.agyProjectSessionIds() : undefined;
     const active = BACKENDS.filter((n) => n !== "antigravity" || agyOn);
     for (const base of new Set(active.map((n) => backend(n).transcriptsDir()))) {
       let dirs: string[] = [];
@@ -258,11 +309,10 @@ export class TranscriptUsage {
       } catch {
         // no transcripts here
       }
-      out.push(...dirs.flatMap((d) => this.read(join(base, d), since)));
+      out.push(...dirs.flatMap((d) => this.read(join(base, d), since, parentIds)));
     }
-    if (agyOn) {
+    if (hasBrain && parentIds) {
       const seenFiles = new Set(out.map((r) => r.file));
-      const parentIds = this.agyProjectSessionIds();
       let cids: string[] = [];
       try {
         cids = readdirSync(agyBrainDir());
@@ -307,47 +357,31 @@ export class TranscriptUsage {
 
   // Incrementally scans a conversation's brain transcript only for subagent conversationIds it
   // spawned, without counting that conversation's own tokens.
-  private scanBrainLinks(cid: string): Set<string> {
+  private scanBrainLinks(cid: string): ReadonlySet<string> {
     const path = agyBrainTranscript(cid);
+    let size: number;
+    try {
+      size = statSync(path).size;
+    } catch {
+      return this.brainLinks.get(path)?.children ?? EMPTY_SET;
+    }
     let st = this.brainLinks.get(path);
     if (!st) this.brainLinks.set(path, (st = { offset: 0, children: new Set() }));
-    let fd: number | undefined;
-    try {
-      const size = statSync(path).size;
-      if (size < st.offset) {
-        st.offset = 0;
-        st.children.clear();
-      }
-      if (size === st.offset) return st.children;
-      fd = openSync(path, "r");
-      let pos = st.offset;
-      let carry = Buffer.alloc(0);
-      while (pos < size) {
-        const buf = Buffer.alloc(Math.min(CHUNK, size - pos));
-        const n = readSync(fd, buf, 0, buf.length, pos);
-        if (n <= 0) break;
-        pos += n;
-        const data = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
-        let start = 0;
-        for (let nl = data.indexOf(0x0a); nl >= 0; nl = data.indexOf(0x0a, start)) {
-          const raw = data.subarray(start, nl);
-          start = nl + 1;
-          if (!raw.includes("Created the following subagent")) continue;
-          try {
-            const d = JSON.parse(raw.toString("utf8")) as { content?: unknown };
-            if (typeof d.content === "string") {
-              for (const m of d.content.matchAll(CREATED_SUB_RE)) st.children.add(m[1]!.toLowerCase());
-            }
-          } catch {}
-        }
-        st.offset += start;
-        carry = data.subarray(start);
-      }
-    } catch {
-      // missing or unreadable brain file
-    } finally {
-      if (fd !== undefined) closeSync(fd);
-    }
+    readLinesIncremental(
+      path,
+      st,
+      () => st.children.clear(),
+      (raw) => {
+        if (!raw.includes("Created the following subagent")) return;
+        try {
+          const d = JSON.parse(raw.toString("utf8")) as { content?: unknown };
+          if (typeof d.content === "string") {
+            for (const m of d.content.matchAll(CREATED_SUB_RE)) st.children.add(m[1]!.toLowerCase());
+          }
+        } catch {}
+      },
+      size,
+    );
     return st.children;
   }
 
@@ -381,7 +415,14 @@ export class TranscriptUsage {
     const prefix = `${host}:`;
     const offsets: Record<string, number> = {};
     for (const [k, st] of this.files) if (k.startsWith(prefix)) offsets[k.slice(prefix.length)] = st.offset;
-    h.busy = run(probeFor({ cwds, since, offsets, ...(all === undefined ? {} : { all }) }))
+    const links: Record<string, RemoteLinkState> = {};
+    for (const [k, st] of this.brainLinks)
+      if (k.startsWith(prefix)) links[k.slice(prefix.length)] = { off: st.offset, ids: [...st.children] };
+    h.busy = run(probeFor({
+      cwds, since, offsets,
+      ...(all === undefined ? {} : { all }),
+      ...(Object.keys(links).length ? { links } : {}),
+    }))
       .then((out) => {
         const r = parseReply(out);
         for (const [p, d] of Object.entries(r.data)) {
@@ -390,8 +431,15 @@ export class TranscriptUsage {
           const st = this.state(prefix + p);
           if (brainKey) st.brainKey = brainKey;
           if (d.reset || d.off < st.offset) Object.assign(st, { offset: 0, ...blank(st.brainKey) });
-          for (const line of d.lines) this.take(Buffer.from(line, "utf8"), st);
+          for (const line of d.lines) this.take(Buffer.from(line, "utf8"), st, false);
           st.offset = d.off;
+        }
+        for (const [p, l] of Object.entries(r.links ?? {})) {
+          const key = prefix + p;
+          let st = this.brainLinks.get(key);
+          if (!st || l.reset || l.off < st.offset) this.brainLinks.set(key, (st = { offset: 0, children: new Set() }));
+          for (const id of l.ids) st.children.add(id.toLowerCase());
+          st.offset = l.off;
         }
         Object.assign(h, { listing: r.listing, read_at: Date.now(), error: null });
         h.files = new Set(Object.values(r.listing).flatMap((fs) => fs.flatMap((f) => [f.p, ...f.subs]))).size;
@@ -411,39 +459,19 @@ export class TranscriptUsage {
     return st;
   }
 
-  private readOne(path: string, brainKey?: string): FileRead {
+  private readOne(path: string, brainKey?: string, scanSubagents = false): FileRead {
     const st = this.state(path);
     if (brainKey) st.brainKey = brainKey.toLowerCase();
-    let fd: number | undefined;
-    try {
-      const size = statSync(path).size;
-      if (size < st.offset) Object.assign(st, { offset: 0, ...blank(st.brainKey) });
-      fd = openSync(path, "r");
-      let pos = st.offset;
-      let carry = Buffer.alloc(0);
-      while (pos < size) {
-        const buf = Buffer.alloc(Math.min(CHUNK, size - pos));
-        const n = readSync(fd, buf, 0, buf.length, pos);
-        if (n <= 0) break;
-        pos += n;
-        const data = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
-        let start = 0;
-        for (let nl = data.indexOf(0x0a); nl >= 0; nl = data.indexOf(0x0a, start)) {
-          this.take(data.subarray(start, nl), st);
-          start = nl + 1;
-        }
-        st.offset += start;
-        carry = data.subarray(start);
-      }
-    } catch {
-      // a transcript that vanished or cannot be read keeps what it had
-    } finally {
-      if (fd !== undefined) closeSync(fd);
-    }
+    readLinesIncremental(
+      path,
+      st,
+      () => Object.assign(st, blank(st.brainKey)),
+      (line) => this.take(line, st, scanSubagents),
+    );
     return st;
   }
 
-  private take(line: Buffer, st: FileRead): void {
+  private take(line: Buffer, st: FileRead, scanSubagents = false): void {
     if (st.agent === null) {
       const n = agentNameOf(line);
       if (n !== undefined) {
@@ -451,7 +479,7 @@ export class TranscriptUsage {
         return;
       }
     }
-    if (line.includes(":call_")) {
+    if (scanSubagents && line.includes(":call_")) {
       const raw = line.toString("utf8");
       for (const m of raw.matchAll(SUB_CALL_RE)) st.subagents.add(m[1]!.toLowerCase());
     }

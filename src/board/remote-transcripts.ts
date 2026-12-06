@@ -20,12 +20,23 @@
 // background (server.ts), so neither holds up a request.
 import { spawn } from "node:child_process";
 
+export interface RemoteLinkState {
+  off: number;
+  ids: string[];
+}
+
+export interface RemoteLinkUpdate extends RemoteLinkState {
+  reset: boolean;
+}
+
 export interface RemoteQuery {
   cwds: string[];
   since: number;
   offsets: Record<string, number>;
   // Also every projects/ dir, listed under "*", leaving out files last written before this time.
   all?: number;
+  // Already-scanned Antigravity subagent link state per file, so warm polls never re-read from byte 0.
+  links?: Record<string, RemoteLinkState>;
 }
 
 export interface RemoteFile {
@@ -36,6 +47,8 @@ export interface RemoteFile {
 export interface RemoteRead {
   listing: Record<string, RemoteFile[]>;
   data: Record<string, { off: number; reset: boolean; lines: string[] }>;
+  // Newly scanned Antigravity subagent link state per file (omitted when nothing changed).
+  links?: Record<string, RemoteLinkUpdate>;
 }
 
 // Runs the script on the host and resolves to what it printed.
@@ -47,6 +60,9 @@ import base64, json, os, re, sys
 def agy_enabled():
     return bool(os.environ.get("SF_AGY_BRAIN") or os.environ.get("SF_AGY_HOME") or not os.environ.get("CLAUDE_CONFIG_DIR"))
 
+def claude_projects_root():
+    return os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
+
 def agy_projects_root():
     agy = os.environ.get("SF_AGY_HOME") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "superfactory", "antigravity")
     return os.path.join(agy, "projects")
@@ -55,23 +71,25 @@ def brain_root():
     if not agy_enabled():
         return None
     if os.environ.get("SF_AGY_BRAIN"):
-        return os.environ["SF_AGY_BRAIN"]
-    if os.environ.get("SF_AGY_HOME"):
-        return os.path.join(os.environ["SF_AGY_HOME"], "brain")
-    return os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "brain")
+        b = os.environ["SF_AGY_BRAIN"]
+    elif os.environ.get("SF_AGY_HOME"):
+        b = os.path.join(os.environ["SF_AGY_HOME"], "brain")
+    else:
+        b = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "brain")
+    return b if os.path.isdir(b) else None
 
 def brain_transcript(broot, cid):
     return os.path.join(broot, cid, ".system_generated", "logs", "transcript.jsonl")
 
 def project_roots():
-    roots = [os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")]
+    roots = [(claude_projects_root(), False)]
     if agy_enabled():
-        roots.append(agy_projects_root())
+        roots.append((agy_projects_root(), True))
     return roots
 
 def projects_for(cwd):
     key = re.sub(r"[^A-Za-z0-9]", "-", cwd)
-    return [os.path.join(r, key) for r in project_roots()]
+    return [(os.path.join(r, key), is_agy) for r, is_agy in project_roots()]
 
 MARK = "--sf-transcripts--"
 KEEP = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
@@ -126,27 +144,71 @@ def slim(line):
         out["quotaLimits"] = {k: q.get(k) for k in ("rateLimitType", "status", "resetsAt")}
     return json.dumps(out, separators=(",", ":"))
 
-def take(path, off, out):
-    if path in out:
-        return
+def read_incremental(path, off):
     try:
         size = os.stat(path).st_size
     except OSError:
-        return
+        return None
     reset = size < off
     if reset:
         off = 0
     if size == off:
-        return
+        return (off, reset, b"")
     try:
         with open(path, "rb") as f:
             f.seek(off)
             data = f.read(size - off)
     except OSError:
-        return
+        return None
     end = data.rfind(b"\n") + 1
-    lines = [s for s in (slim(raw) for raw in data[:end].split(b"\n")[:-1]) if s is not None]
-    out[path] = {"off": off + end, "reset": reset, "lines": lines}
+    return (off + end, reset, data[:end])
+
+def extract_links(kind, chunk):
+    found = set()
+    if not chunk:
+        return found
+    if kind == "proj":
+        if b":call_" in chunk:
+            for m in SUB_CALL_RE.finditer(chunk):
+                found.add(m.group(1).decode("ascii").lower())
+        return found
+    if b"Created the following subagent" not in chunk:
+        return found
+    for raw in chunk.split(b"\n"):
+        if b"Created the following subagent" not in raw:
+            continue
+        try:
+            d = json.loads(raw)
+        except Exception:
+            continue
+        c = d.get("content") if isinstance(d, dict) else None
+        if isinstance(c, str):
+            for m in CREATED_SUB_RE.finditer(c):
+                found.add(m.group(1).lower())
+    return found
+
+def take(path, off, out, taken, scan_kind=None, known_links=None, link_out=None, link_cache=None):
+    if path in taken:
+        return
+    taken.add(path)
+    res = read_incremental(path, off)
+    if res is None:
+        return
+    new_off, reset, chunk = res
+    if chunk or reset:
+        lines = [s for s in (slim(raw) for raw in chunk.split(b"\n")[:-1]) if s is not None]
+        out[path] = {"off": new_off, "reset": reset, "lines": lines}
+    if scan_kind and link_cache is not None and path not in link_cache:
+        info = known_links.get(path) if known_links else None
+        loff = info.get("off", 0) if isinstance(info, dict) else None
+        if reset or (loff is None and off == 0) or loff == off:
+            base = set() if (reset or loff is None) else set(info.get("ids") or ())
+            added = extract_links(scan_kind, chunk)
+            ids = base | added
+            link_cache[path] = ids
+            if reset or new_off != (loff if loff is not None else -1):
+                is_reset = reset or loff is None
+                link_out[path] = {"off": new_off, "reset": is_reset, "ids": sorted(ids if is_reset else added)}
 
 def fresh(p, since):
     try:
@@ -170,102 +232,89 @@ def agy_project_sids():
             pass
     return ids
 
-def brain_links(broot, cid, cache):
-    if cid in cache:
-        return cache[cid]
-    found = set()
-    bp = brain_transcript(broot, cid)
-    try:
-        with open(bp, "rb") as f:
-            for raw in f:
-                if b"Created the following subagent" not in raw:
-                    continue
-                try:
-                    d = json.loads(raw)
-                except Exception:
-                    continue
-                c = d.get("content") if isinstance(d, dict) else None
-                if isinstance(c, str):
-                    for m in CREATED_SUB_RE.finditer(c):
-                        found.add(m.group(1).lower())
-    except OSError:
-        pass
-    cache[cid] = found
-    return found
+def scan_links(path, kind, known_links, link_out, link_cache):
+    if path in link_cache:
+        return link_cache[path]
+    info = known_links.get(path)
+    off = info.get("off", 0) if isinstance(info, dict) else 0
+    prev = set(info.get("ids") or ()) if isinstance(info, dict) else set()
+    res = read_incremental(path, off)
+    if res is None:
+        link_cache[path] = prev
+        return prev
+    new_off, reset, chunk = res
+    base = set() if reset else set(prev)
+    added = extract_links(kind, chunk)
+    ids = base | added
+    link_cache[path] = ids
+    if reset or new_off != off or info is None:
+        is_reset = reset or info is None
+        link_out[path] = {"off": new_off, "reset": is_reset, "ids": sorted(ids if is_reset else added)}
+    return ids
 
-def proj_subagents(path):
-    found = set()
-    try:
-        with open(path, "rb") as f:
-            for raw in f:
-                if b":call_" not in raw:
-                    continue
-                for m in SUB_CALL_RE.finditer(raw):
-                    found.add(m.group(1).decode("ascii").lower())
-    except OSError:
-        pass
-    return found
-
-def agy_subagent_paths(proj_path, sid, broot, proj_sids, link_cache):
+def agy_subagent_paths(proj_path, sid, since, offsets, data, taken, broot, proj_sids, known_links, link_out, link_cache):
     root_id = sid.lower()
     seen = set()
-    queue = list(proj_subagents(proj_path) | brain_links(broot, sid, link_cache))
+    queue = list(scan_links(proj_path, "proj", known_links, link_out, link_cache) |
+                 scan_links(brain_transcript(broot, sid), "brain", known_links, link_out, link_cache))
     while queue:
         cid = queue.pop(0).lower()
         if cid == root_id or cid in seen or cid in proj_sids:
             continue
         seen.add(cid)
-        for nxt in brain_links(broot, cid, link_cache):
+        bp = brain_transcript(broot, cid)
+        if fresh(bp, since):
+            take(bp, offsets.get(bp, 0), data, taken, "brain", known_links, link_out, link_cache)
+        for nxt in scan_links(bp, "brain", known_links, link_out, link_cache):
             if nxt not in seen:
                 queue.append(nxt)
     return [brain_transcript(broot, cid) for cid in sorted(seen)]
 
-def files(d, since, broot, proj_sids, link_cache):
-    try:
-        names = sorted(os.listdir(d))
-    except OSError:
-        return []
-    got = []
-    for n in names:
-        p = os.path.join(d, n)
-        if not n.endswith(".jsonl") or not fresh(p, since):
-            continue
-        sid = n[:-len(".jsonl")]
-        sub = os.path.join(d, sid, "subagents")
-        try:
-            subs = [os.path.join(sub, s) for s in sorted(os.listdir(sub)) if s.endswith(".jsonl")]
-        except OSError:
-            subs = []
-        if broot and UUID_RE.match(sid):
-            subs.extend(agy_subagent_paths(p, sid, broot, proj_sids, link_cache))
-        got.append({"p": p, "subs": [s for s in dict.fromkeys(subs) if fresh(s, since)]})
-    return got
-
-def collect(dirs, since, offsets, data, broot, proj_sids, link_cache):
+def collect(dirs, since, offsets, data, taken, broot, proj_sids, known_links, link_out, link_cache):
     seen = []
-    for d in dirs:
-        for f in files(d, since, broot, proj_sids, link_cache):
-            seen.append(f)
-            for p in [f["p"]] + f["subs"]:
-                take(p, offsets.get(p, 0), data)
+    for d, is_agy in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            if not n.endswith(".jsonl") or not fresh(p, since):
+                continue
+            sid = n[:-len(".jsonl")]
+            use_agy = bool(is_agy and broot and UUID_RE.match(sid))
+            take(p, offsets.get(p, 0), data, taken, "proj" if use_agy else None, known_links, link_out, link_cache)
+            sub = os.path.join(d, sid, "subagents")
+            try:
+                subs = [os.path.join(sub, s) for s in sorted(os.listdir(sub)) if s.endswith(".jsonl")]
+            except OSError:
+                subs = []
+            if use_agy:
+                subs.extend(agy_subagent_paths(p, sid, since, offsets, data, taken, broot, proj_sids, known_links, link_out, link_cache))
+            fresh_subs = [s for s in dict.fromkeys(subs) if fresh(s, since)]
+            for s in fresh_subs:
+                take(s, offsets.get(s, 0), data, taken)
+            seen.append({"p": p, "subs": fresh_subs})
     return seen
 
 def main(q):
-    listing, data = {}, {}
+    listing, data, link_out = {}, {}, {}
+    taken = set()
     broot = brain_root()
     proj_sids = agy_project_sids() if broot else set()
+    known_links = q.get("links") or {}
     link_cache = {}
     for cwd in q["cwds"]:
         dirs = dict.fromkeys(projects_for(cwd) + projects_for(os.path.realpath(cwd)))
-        listing[cwd] = collect(dirs, q["since"], q["offsets"], data, broot, proj_sids, link_cache)
+        listing[cwd] = collect(dirs, q["since"], q["offsets"], data, taken, broot, proj_sids, known_links, link_out, link_cache)
     if q.get("all") is not None:
         dirs = []
-        for root in project_roots():
+        for root, is_agy in project_roots():
             try:
-                dirs.extend(os.path.join(root, n) for n in sorted(os.listdir(root)))
+                dirs.extend((os.path.join(root, n), is_agy) for n in sorted(os.listdir(root)))
             except OSError:
                 pass
-        all_files = collect(dirs, q["all"], q["offsets"], data, broot, proj_sids, link_cache)
+        all_files = collect(dirs, q["all"], q["offsets"], data, taken, broot, proj_sids, known_links, link_out, link_cache)
         if broot:
             listed = set()
             for f in all_files:
@@ -282,10 +331,13 @@ def main(q):
                 if bp in listed or not fresh(bp, q["all"]):
                     continue
                 listed.add(bp)
-                take(bp, q["offsets"].get(bp, 0), data)
+                take(bp, q["offsets"].get(bp, 0), data, taken, "brain", known_links, link_out, link_cache)
                 all_files.append({"p": bp, "subs": []})
         listing["*"] = all_files
-    sys.stdout.write("\n" + MARK + "\n" + json.dumps({"listing": listing, "data": data}, separators=(",", ":")))
+    reply = {"listing": listing, "data": data}
+    if link_out:
+        reply["links"] = link_out
+    sys.stdout.write("\n" + MARK + "\n" + json.dumps(reply, separators=(",", ":")))
 `;
 
 // What a login shell prints on its own (a motd, an rc file's echo) comes before the script's

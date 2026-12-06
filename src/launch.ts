@@ -150,27 +150,31 @@ export const gitEnv = (over: GitOver = "https"): Record<string, string> => (over
 export const startLock = (ws: Workspace, name: string) => join(ws.runDir, `start-${name}.lock`);
 const START_LOCK_WAIT_MS = 150_000;
 
-// wait, for a caller with a deadline: how long to wait for the session to be listed live (90 s),
-// the epoch ms of the last listing, and how long the start itself may take; also optional per-launch
-// model/effort overrides.
+export interface LaunchOptions {
+  waitS?: number;
+  pollMs?: number;
+  lastPollAt?: number;
+  startMs?: number;
+  locked?: boolean;
+  overrides?: LaunchOverrides;
+}
+
+// opts: timing/locking options for a caller with a deadline (how long to wait for the session to
+// be listed live (90 s), the epoch ms of the last listing, and how long the start itself may take),
+// plus optional per-launch overrides (model, effort, ...).
 export function launch(ws: Workspace, agent: Agent, cwd: string, prompt: string, appendix: string | null = null, phase: Phase = undefined, t: Transport = transportFor(ws, agent),
-  wait: { waitS?: number; pollMs?: number; lastPollAt?: number; startMs?: number; locked?: boolean; model?: string; effort?: string } = {}): Session {
-  if (!wait.locked)
-    return withLock(startLock(ws, agent.name), () => launch(ws, agent, cwd, prompt, appendix, phase, t, { ...wait, locked: true }), START_LOCK_WAIT_MS);
-  const overrides: LaunchOverrides = {
-    ...(wait.model ? { model: wait.model } : {}),
-    ...(wait.effort ? { effort: wait.effort } : {}),
-  };
+  opts: LaunchOptions = {}): Session {
+  if (!opts.locked)
+    return withLock(startLock(ws, agent.name), () => launch(ws, agent, cwd, prompt, appendix, phase, t, { ...opts, locked: true }), START_LOCK_WAIT_MS);
   const sid = t.start({
     agent, cwd, prompt, appendix, phase, runDir: ws.runDir,
-    args: (appendixPath) => launchArgs(ws, agent, prompt, appendixPath, phase, overrides),
+    args: (appendixPath) => launchArgs(ws, agent, prompt, appendixPath, phase, opts.overrides),
     env: { ...process.env, ...GIT_HTTPS_ENV },
-    ...(wait.model ? { model: wait.model } : {}),
-    ...(wait.effort ? { effort: wait.effort } : {}),
-    ...(wait.startMs ? { timeoutMs: wait.startMs } : {}),
+    ...(opts.overrides ? { overrides: opts.overrides } : {}),
+    ...(opts.startMs ? { timeoutMs: opts.startMs } : {}),
   });
-  const waitS = wait.waitS ?? 90;
-  const s = pollForName(t, agent.name, waitS, wait.pollMs, wait.lastPollAt);
+  const waitS = opts.waitS ?? 90;
+  const s = pollForName(t, agent.name, waitS, opts.pollMs, opts.lastPollAt);
   // Started, and then the listing could not be had: the session may well be up, so this is
   // unknown, not a failed start.
   if (s instanceof Unreachable) throw new Unreachable(s.host, s.why, `${agent.name} was started (launch id ${sid}), and then ${s.message}`);
@@ -181,7 +185,7 @@ export function launch(ws: Workspace, agent: Agent, cwd: string, prompt: string,
   }
   // The agent's ended rows go once a start is up (stopped.ts); a caller with a deadline (the hook's
   // wake) has no time for the listing and the removals, and leaves them to the next start.
-  if (wait.lastPollAt === undefined || wait.lastPollAt === Infinity) clearEnded(agent.name, t, s.id);
+  if (opts.lastPollAt === undefined || opts.lastPollAt === Infinity) clearEnded(agent.name, t, s.id);
   return s;
 }
 

@@ -596,7 +596,7 @@ function cmdDispatch(ws: Workspace, argv: string[]) {
   const fixing = fixRound || fixOff || cur === "fixing";
   const firstPrompt = fixing ? fixingPrompt(ws, ag, ticket, handoffPath(wt)) : buildingPrompt(ws, ag, ticket, handoffPath(wt));
   const prompt = (given ?? firstPrompt) + (noSlot ? `\n\n${noSlot}` : "");
-  const started = launch(ws, ag, wt, prompt, appendix?.text ?? null, "build", t, overrides);
+  const started = launch(ws, ag, wt, prompt, appendix?.text ?? null, "build", t, { overrides });
   if (rec === null || cur === null) {
     transition(ws, ticket, "building", { agent: name, stack, worktree: wt, evidence: `building session ${started.id}` });
   } else {
@@ -641,7 +641,7 @@ function titled(ws: Workspace, ticket: string, given: string | undefined) {
 function onDemand(ws: Workspace, ag: Agent, prompt: () => string, overrides?: LaunchOverrides): () => Session {
   const text = prompt();
   const appendix = roleAppendix(ws, ag);
-  return () => launch(ws, ag, roleOf(ws, ag).cwd as string, text, appendix, undefined, transportFor(ws, ag), overrides);
+  return () => launch(ws, ag, roleOf(ws, ag).cwd as string, text, appendix, undefined, transportFor(ws, ag), { overrides });
 }
 
 // A designer reads every repo and writes none, so it has no worktree or stack: one session in the
