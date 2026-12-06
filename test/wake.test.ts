@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,7 +18,7 @@ import { trackerTitle } from "../src/tracker/title.js";
 import { wake } from "../src/wake.js";
 import { queueStateFile } from "../src/watchers/queue.js";
 import { openWorkspace } from "../src/workspace.js";
-import { factory, TOML, tempWorkspace } from "./helpers.js";
+import { factory, startFakeHostDaemon, TOML, tempWorkspace } from "./helpers.js";
 
 const ASSISTANT_TOML = TOML.replace("[tracker]", `[roles.assistant]
 cwd = "assistants"
@@ -230,68 +229,80 @@ test("factory assistant <name> starts an assistant that is off fresh, and leaves
   assert.equal(starts().length, 1);
 });
 test("a session on a host wakes only agents on its own host, via the host's daemon, and lets a message to any other through", async () => {
-  const { ws, calls } = fakeFleet(HOSTED_TOML);
+  const { ws, calls, starts } = fakeFleet(HOSTED_TOML);
   // the lead and bea are on the primary, which a host cannot list: nothing is asked, the send goes
   for (const to of ["ada", "bea"]) {
     const r = wakeHook(ws, to, ["--from-host", "far"]);
     assert.equal(r.status, 0, `${to}: ${r.stderr}`);
   }
   assert.deepEqual(calls(), []);
-  // rae is on far too: same-host wake routes through far's daemon (transportFor), never localFor,
-  // with no cross-machine settle
-  const token = "t".repeat(40);
-  writeFileSync(join(ws, "daemon.toml"), "[daemon]\nport = 8787\n");
-  writeFileSync(join(ws, "workspace.toml"), "[human]\nname = \"Alex\"\n");
-  const hash = [join(ws, "daemon.toml"), join(ws, "workspace.toml")]
-    .reduce((h, p) => h.update(readFileSync(p)), createHash("sha256"))
-    .digest("hex");
-  const logFile = join(ws, "daemon-reqs.jsonl");
-  writeFileSync(logFile, "");
-  const srvScript = `
-    import { createServer } from "node:http";
-    import { appendFileSync } from "node:fs";
-    const { TOKEN, HASH, LOG } = process.env;
-    const sessions = [];
-    createServer((req, res) => {
-      let body = "";
-      req.on("data", (c) => (body += c));
-      req.on("end", () => {
-        const parsed = body ? JSON.parse(body) : null;
-        appendFileSync(LOG, JSON.stringify({ method: req.method, url: req.url, body: parsed }) + "\\n");
-        const send = (code, v) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(v)); };
-        if (req.headers.authorization !== "Bearer " + TOKEN) return send(401, { error: "bad token" });
-        if (req.headers["x-factory-hash"] !== HASH) return send(409, { error: "config drift", hash: HASH });
-        if (req.method === "GET" && req.url.startsWith("/agents")) return send(200, { sessions });
-        if (req.method === "POST" && req.url === "/agents/rae/start") {
-          sessions.push({ id: "r1", name: "rae", kind: "background", state: "idle", alive: true, cwd: parsed?.cwd });
-          return send(200, { id: "r1" });
-        }
-        send(404, { error: "no such route" });
-      });
-    }).listen(0, "127.0.0.1", function () { console.log(this.address().port); });
-  `;
-  const proc = spawn(process.execPath, ["--input-type=module", "-e", srvScript], {
-    env: { ...process.env, TOKEN: token, HASH: hash, LOG: logFile },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const port = await new Promise<number>((resolve, reject) => {
-    proc.stdout.once("data", (d) => resolve(Number(String(d).trim())));
-    proc.once("error", reject);
-    proc.once("exit", (c) => reject(new Error(`fake daemon exited ${c}`)));
+  // rae is on far too: same-host listing stays local, start routes through far's daemon, with no cross-machine settle
+  const daemon = await startFakeHostDaemon(ws, {
+    tokenFile: "token",
+    startId: "r1",
+    onStartWrite: [{ path: join(ws, "live.json"), content: JSON.stringify([{ id: "r1", name: "rae", kind: "background", state: "idle", pid: process.pid, cwd: "/far/rae" }]) }],
   });
   try {
-    writeFileSync(join(ws, "factory.toml"), HOSTED_TOML.replace("http://127.0.0.1:9", `http://127.0.0.1:${port}`));
+    writeFileSync(join(ws, "factory.toml"), HOSTED_TOML.replace("http://127.0.0.1:9", daemon.url));
     const t0 = Date.now();
     const r = wakeHook(ws, "rae", ["--from-host", "far"]);
     assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual(calls(), [], "same-host wake must route through the host daemon, never localFor");
-    const reqs = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { method: string; url: string; body: Record<string, unknown> | null });
-    const starts = reqs.filter((q) => q.method === "POST" && q.url === "/agents/rae/start");
-    assert.equal(starts.length, 1);
-    assert.equal(starts[0]!.body?.cwd, "/far/rae");
+    assert.deepEqual(starts(), [], "same-host start must route through the host daemon, not localFor");
+    const reqs = daemon.requests();
+    assert.equal(reqs.filter((q) => q.method === "GET" && q.url.startsWith("/agents")).length, 0, "same-host listing stays local");
+    const daemonStarts = reqs.filter((q) => q.method === "POST" && q.url === "/agents/rae/start");
+    assert.equal(daemonStarts.length, 1);
+    assert.equal(daemonStarts[0]!.body?.cwd, "/far/rae");
     assert.ok(Date.now() - t0 < 10_000, "no settle for a wake on the sender's own machine");
+
+    // Once live, a second same-host wake sees it locally without hitting the daemon at all.
+    const r2 = wakeHook(ws, "rae", ["--from-host", "far"]);
+    assert.equal(r2.status, 0, r2.stderr);
+    assert.equal(daemon.requests().length, reqs.length, "already-live same-host peer must not call the daemon");
   } finally {
-    proc.kill();
+    daemon.close();
+  }
+});
+
+test("same-host Claude wake falls back to localFor on config drift or unreadable token, and blocks with exit 2 on daemon HTTP 500", async () => {
+  // 1) Daemon returns 409 config drift: falls back to localFor so rae still wakes.
+  {
+    const { ws, starts } = fakeFleet(HOSTED_TOML.replace('cwd = "/far/rae"', 'cwd = "reviewers"'));
+    const daemon = await startFakeHostDaemon(ws, { tokenFile: "token", expectHash: "0".repeat(64) });
+    try {
+      writeFileSync(join(ws, "factory.toml"), HOSTED_TOML.replace('cwd = "/far/rae"', `cwd = "${join(ws, "reviewers")}"`).replace("http://127.0.0.1:9", daemon.url));
+      const r = wakeHook(ws, "rae", ["--from-host", "far"]);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(starts().length, 1, "409 config drift should fall back to localFor.start");
+    } finally {
+      daemon.close();
+    }
+  }
+  // 2) Unreadable/missing token_file (e.g. primary-only path or HOME-shifted ~): falls back to localFor.
+  {
+    const { ws, starts } = fakeFleet(HOSTED_TOML);
+    writeFileSync(
+      join(ws, "factory.toml"),
+      HOSTED_TOML.replace('cwd = "/far/rae"', `cwd = "${join(ws, "reviewers")}"`).replace('token_file = "token"', 'token_file = "missing-token"'),
+    );
+    const r = wakeHook(ws, "rae", ["--from-host", "far"]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(starts().length, 1, "missing token_file should fall back to localFor.start");
+  }
+  // 3) Daemon is reachable, authorized, and hash-matched, but POST /agents/rae/start returns HTTP 500:
+  //    PreToolUse must block with exit 2 and the error reason (never silent exit 0).
+  {
+    const { ws, starts } = fakeFleet(HOSTED_TOML);
+    const daemon = await startFakeHostDaemon(ws, { tokenFile: "token", startStatus: 500, startError: "spawn boom" });
+    try {
+      writeFileSync(join(ws, "factory.toml"), HOSTED_TOML.replace("http://127.0.0.1:9", daemon.url));
+      const r = wakeHook(ws, "rae", ["--from-host", "far"]);
+      assert.equal(r.status, 2, `expected exit 2, got ${r.status} stderr=${r.stderr}`);
+      assert.match(r.stderr, /rae is off and did not start: host far daemon failed to start rae: HTTP 500 spawn boom/);
+      assert.deepEqual(starts(), [], "daemon HTTP 500 must not silently fall back");
+    } finally {
+      daemon.close();
+    }
   }
 });
 

@@ -21,7 +21,7 @@ import { firstAgentName } from "../agent-name.js";
 import { backend, backendFor } from "../backends/index.js";
 import { lead } from "../fleet.js";
 import { transportFor } from "../transport.js";
-import { WAKE_SETTLE_S, wake } from "../wake.js";
+import { sameHostTransport, sameHostWakeLock, WAKE_SETTLE_S, wake } from "../wake.js";
 import { openWorkspace, resolveWorkspace } from "../workspace.js";
 
 export const WAKE_HOOK_TIMEOUT_S = 90;
@@ -139,10 +139,11 @@ export function hook(argv: string[], input: string, workspace?: string): HookRes
   const settle = !fromHost && agent.host ? settleS : 0;
   // Everything, the settle included, ends 5 s before the hook would be killed.
   const deadline = t0 + (timeoutS - 5 - settle) * 1000;
-  const t = transportFor(ws, agent);
+  const sameHost = Boolean(fromHost && agent.host === fromHost);
+  const t = sameHost ? sameHostTransport(ws, agent) : transportFor(ws, agent);
   let w;
   try {
-    w = wake(ws, agent, { waitS, deadline, t });
+    w = wake(ws, agent, { waitS, deadline, t, ...(sameHost ? { lockPath: sameHostWakeLock(ws, agent.name) } : {}) });
   } catch (e) {
     return failOpen("PreToolUse", ws.logsDir, sender, to, e);
   }

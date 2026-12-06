@@ -148,7 +148,7 @@ export const gitEnv = (over: GitOver = "https"): Record<string, string> => (over
 // ws.runDir. A hosted agent woken from the primary (over the remote transport) and from its host at
 // once is under two locks, and the daemon's start route takes none, so those two can still race.
 export const startLock = (ws: Workspace, name: string) => join(ws.runDir, `start-${name}.lock`);
-const START_LOCK_WAIT_MS = 150_000;
+export const START_LOCK_WAIT_MS = 150_000;
 
 export interface LaunchOptions {
   waitS?: number;
@@ -169,7 +169,7 @@ export function launch(ws: Workspace, agent: Agent, cwd: string, prompt: string,
   const sid = t.start({
     agent, cwd, prompt, appendix, phase, runDir: ws.runDir,
     args: (appendixPath) => launchArgs(ws, agent, prompt, appendixPath, phase, opts.overrides),
-    env: { ...process.env, ...GIT_HTTPS_ENV },
+    env: { ...process.env, ...gitEnv(agent.host ? ws.config.hosts[agent.host]?.gitOver : undefined) },
     ...(opts.overrides ? { overrides: opts.overrides } : {}),
     ...(opts.startMs ? { timeoutMs: opts.startMs } : {}),
   });

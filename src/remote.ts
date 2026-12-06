@@ -39,7 +39,7 @@ import type { Workspace } from "./workspace.js";
 import { FactoryError } from "./util.js";
 
 export class Unreachable extends FactoryError {
-  constructor(readonly host: string, readonly why: string, message = `host ${host} is unknown: ${why}`) {
+  constructor(readonly host: string, readonly why: string, message = `host ${host} is unknown: ${why}`, readonly httpStatus?: number) {
     super(message);
   }
 
@@ -103,10 +103,10 @@ function headers(h: Host): { headers: Record<string, string>; hash: string } {
 }
 
 const refusal = (h: Host, r: Reply, ours: string): Unreachable | null =>
-  r.status === 401 ? new Unreachable(h.name, "it refused the token")
-  : r.status === 409 ? new Unreachable(h.name, `hash mismatch: the daemon's config hashes to ${String(r.body.hash ?? "?").slice(0, 12)}, ${h.hashFiles.join(" + ")} hash to ${ours.slice(0, 12)}`)
+  r.status === 401 ? new Unreachable(h.name, "it refused the token", undefined, 401)
+  : r.status === 409 ? new Unreachable(h.name, `hash mismatch: the daemon's config hashes to ${String(r.body.hash ?? "?").slice(0, 12)}, ${h.hashFiles.join(" + ")} hash to ${ours.slice(0, 12)}`, undefined, 409)
   : r.status >= 200 && r.status < 300 ? null
-  : new Unreachable(h.name, `HTTP ${r.status}${r.body.error ? ` ${String(r.body.error)}` : ""}`);
+  : new Unreachable(h.name, `HTTP ${r.status}${r.body.error ? ` ${String(r.body.error)}` : ""}`, undefined, r.status);
 
 // The CLI's calls are synchronous, as the local transport's are, so a request runs in a child node.
 // The request goes on stdin, keeping the token out of the process list.
