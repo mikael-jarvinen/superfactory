@@ -7,12 +7,15 @@ import { join } from "node:path";
 import type { Agent, BackendName, Repo } from "./config.js";
 import type { Session } from "./fleet.js";
 import type { LaunchOverrides, Phase } from "./launch.js";
+import type { ModelUpdate, ModelUpdateResult } from "./backends/backend.js";
 import { instant } from "./backends/claude.js";
 import { backend } from "./backends/index.js";
 import { remote, Unreachable } from "./remote.js";
 import type { Workspace } from "./workspace.js";
 import { die } from "./util.js";
 import { branchPushed, ensureWorktree, git, worktreeDirty, worktreePath } from "./worktree.js";
+
+export type { ModelUpdate, ModelUpdateResult };
 
 // What starting a session needs.
 // The transport writes the appendix and settings files on the machine that runs the session,
@@ -68,6 +71,9 @@ export interface Transport {
   // Puts a message into a live session of a backend that has deliver (AgentBackend.deliver), on
   // the machine the session runs on.
   deliver(name: string, s: Session, text: string, from: string): void;
+  // Updates model and/or effort on a live session of a backend that supports it (AgentBackend.setModel),
+  // without stopping the session. When `s` is omitted on a local transport, looks up the agent's live session.
+  setModel(name: string, update: ModelUpdate, s?: Session): ModelUpdateResult;
   // The worktree for the item, made or reused (worktree.ts's ensureWorktree); throws when it cannot.
   worktree(q: WorktreeRequest): { wt: string; how: string };
   worktreeLeft(q: WorktreeRequest): WorktreeLeft;
@@ -101,6 +107,13 @@ const localTransport = (name: BackendName): Transport => ({
     const b = backend(name);
     if (!b.deliver) throw new Error(`${b.name} sessions take no delivered message`);
     b.deliver(s, text, from);
+  },
+  setModel(agentName, update, session) {
+    const b = backend(name);
+    if (!b.setModel) die(`${agentName} runs under ${b.name}, which does not support live model updates`);
+    const s = session ?? pick(localFor(name), b.sessions(false).filter(isAgentSession(agentName)));
+    if (!s || !b.alive(s)) die(`${agentName} is not running, so its model cannot be updated`);
+    return b.setModel(s, update);
   },
   worktree(q) {
     return ensureWorktree(q.repo.path, q.ticket, q.repo.base, q.repo.gitOver);

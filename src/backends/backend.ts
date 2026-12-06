@@ -26,6 +26,21 @@ export interface LaunchSpec {
   permissionMode?: string;
 }
 
+// A live model/effort update on a running session.
+export interface ModelUpdate {
+  model?: string;
+  effort?: string;
+}
+
+export interface ModelUpdateResult {
+  applied: boolean;
+  queued: boolean;
+  model: string | null;
+  effort: string | null;
+  pendingModel?: string;
+  pendingEffort?: string;
+}
+
 export interface AgentBackend extends BackendCapabilities {
   readonly name: string;
 
@@ -46,6 +61,8 @@ export interface AgentBackend extends BackendCapabilities {
   // deliver puts a message in a live session as its next prompt, where messageTool cannot reach it.
   readonly messageTool: string | null;
   deliver?(s: Session, text: string, from?: string): void;
+  // setModel updates model and/or effort on a live session without stopping it (antigravity).
+  setModel?(s: Session, update: ModelUpdate): ModelUpdateResult;
 
   installSettings?(ws: Workspace, s: SessionSettings): string;
 

@@ -12,7 +12,7 @@ import { ConfigError, loadConfig } from "../src/config.js";
 import { checkouts, hostChecks, line, workspaceFiles } from "../src/doctor.js";
 import { launch, roleOf, settingsFile } from "../src/launch.js";
 import { builderLeft, fleetLines, type Session, stopWorktree, waitForName, worktreeOf } from "../src/fleet.js";
-import { serveCheckout, serveWorktree, Unreachable } from "../src/remote.js";
+import { serveCheckout, serveModel, serveWorktree, Unreachable } from "../src/remote.js";
 import { loadRec, saveRec } from "../src/state.js";
 import { local, type Transport, transportFor } from "../src/transport.js";
 import { openWorkspace } from "../src/workspace.js";
@@ -77,6 +77,12 @@ createServer((req, res) => {
     const id = body ? JSON.parse(body).id : null;
     if (id === "r422") return send(422, { error: "not that one" }); // a session route: a 422 here is no refusal
     if (req.url === "/agents/rae/stop" || req.url === "/agents/rae/deliver") return send(200, {});
+    if (req.url === "/agents/rae/model") {
+      const q = body ? JSON.parse(body) : {};
+      if (q.model === "bad-model") return send(422, { error: 'rae\\x27s model "bad-model" is not one this agy offers' });
+      if (q.model === "queued-model") return send(200, { applied: false, queued: true, model: "gemini-4-neon", effort: "high", pendingModel: "gemini-4-hydrogen", ...(q.effort ? { pendingEffort: q.effort } : {}) });
+      return send(200, { applied: true, queued: false, model: q.model ?? "gemini-4-neon", effort: q.effort ?? "high" });
+    }
     const q = body ? JSON.parse(body) : {};
     const wt = "/far/" + q.repo + "/.claude/worktrees/" + q.ticket;
     if (req.url === "/agents/cal/start") {
@@ -276,6 +282,7 @@ test("waiting for a started session, a host that cannot be asked on one poll is 
     start: () => "launched1",
     stop: () => assert.fail("not used"),
     deliver: () => assert.fail("not used"),
+    setModel: () => assert.fail("not used"),
     worktree: () => assert.fail("not used"),
     worktreeLeft: () => assert.fail("not used"),
     removeWorktree: () => assert.fail("not used"),
@@ -680,4 +687,71 @@ test("dispatch and review forward --model and --effort overrides locally and to 
   const bad2 = factory(dir, ["review", "--effort", ""]);
   assert.equal(bad2.status, 2);
   assert.match(bad2.stderr, /--effort must be a non-empty string/);
+});
+
+test("factory model sends POST /agents/<name>/model to remote Antigravity hosts and serveModel validates requests", async () => {
+  const remoteAgy = (url: string) =>
+    hostedCal(url).replace(
+      'name = "rae"\nrole = "reviewer"\nhost = "far"',
+      'name = "rae"\nrole = "reviewer"\nhost = "far"\nbackend = "antigravity"',
+    );
+  const dir = workspace(remoteAgy("http://placeholder:1"));
+  const hash = sha(join(dir, "daemon.toml"), join(dir, "workspace.toml"));
+  const d = await fakeDaemon(dir, hash, true);
+  after(() => d.proc.kill());
+  writeFileSync(join(dir, "factory.toml"), remoteAgy(d.url));
+
+  // Idle apply over remote daemon
+  const r1 = factory(dir, ["model", "rae", "--model", "gemini-4-hydrogen", "--effort", "medium"]);
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.match(r1.stdout, /rae \(r1\): model=gemini-4-hydrogen effort=medium/);
+  const m1 = d.requests().filter((q) => q.method === "POST" && q.url === "/agents/rae/model").at(-1);
+  assert.deepEqual(m1?.body, { model: "gemini-4-hydrogen", effort: "medium" });
+
+  // Single-field update omits the other key
+  const r2 = factory(dir, ["model", "rae", "--effort", "low"]);
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.match(r2.stdout, /rae \(r1\): effort=low/);
+  const m2 = d.requests().filter((q) => q.method === "POST" && q.url === "/agents/rae/model").at(-1);
+  assert.deepEqual(m2?.body, { effort: "low" });
+
+  // Queued mid-turn reply prints queued status
+  const r3 = factory(dir, ["model", "rae", "--model", "queued-model", "--effort", "medium"]);
+  assert.equal(r3.status, 0, r3.stderr);
+  assert.match(r3.stdout, /rae \(r1\): queued model=gemini-4-hydrogen effort=medium \(applied after the current turn\)/);
+
+  // Remote 422 is surfaced as a FactoryError (refusal), not Unreachable
+  const ws = openWorkspace(dir);
+  const t = transportFor(ws, ws.config.agents.find((a) => a.name === "rae")!);
+  assert.throws(
+    () => t.setModel("rae", { model: "bad-model" }),
+    (e: unknown) => !(e instanceof Unreachable) && e instanceof Error && /on host far:.*bad-model/.test(e.message),
+  );
+  const r4 = factory(dir, ["model", "rae", "--model", "bad-model"]);
+  assert.equal(r4.status, 1);
+  assert.match(r4.stderr, /on host far:.*bad-model/);
+
+  // Non-Antigravity remote agent (claude) is refused before calling POST /agents/cal/model
+  const r5 = factory(dir, ["model", "cal", "--model", "opus"]);
+  assert.equal(r5.status, 1);
+  assert.match(r5.stderr, /cal runs under claude, which does not support live model updates/);
+  assert.equal(d.requests().some((q) => q.url === "/agents/cal/model"), false);
+
+  // Auth / config-hash mismatch yields Unreachable
+  writeFileSync(join(dir, "workspace.toml"), "[human]\nname = \"Drifted\"\n");
+  assert.throws(() => t.setModel("rae", { model: "gemini-4-hydrogen" }), Unreachable);
+  writeFileSync(join(dir, "workspace.toml"), "[human]\nname = \"Alex\"\n");
+
+  // serveModel validation on the daemon side
+  assert.equal(serveModel(ws, "far", "nobody", { model: "x" }).status, 404);
+  assert.equal(serveModel(ws, "other", "rae", { model: "x" }).status, 404);
+  assert.equal(serveModel(ws, "far", "rae", {}).status, 400);
+  assert.equal(serveModel(ws, "far", "rae", { model: "   " }).status, 400);
+  assert.equal(serveModel(ws, "far", "rae", { effort: 42 as unknown as string }).status, 400);
+  const nonAgy = serveModel(ws, "far", "cal", { model: "opus" });
+  assert.equal(nonAgy.status, 422);
+  assert.match(String(nonAgy.body.error), /does not support live model updates/);
+  const notRunning = serveModel(ws, "far", "rae", { model: "gemini-4-hydrogen" });
+  assert.equal(notRunning.status, 422);
+  assert.match(String(notRunning.body.error), /rae is not running/);
 });

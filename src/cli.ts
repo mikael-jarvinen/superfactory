@@ -99,6 +99,10 @@ usage: factory [--workspace <dir>] <command> [options]
                                   stop a teammate; refuses on uncommitted or unpushed work. Keeps
                                   its session listed, stopped, for wake, and the worktree unless
                                   --remove-worktree.
+  model <agent> [--model <m>] [--effort <e>]
+                                  update model and/or effort on a live Antigravity session without
+                                  stopping it. Applied immediately when idle, or queued for right
+                                  after the current turn ends when mid-turn.
   review [--name <r>] [--prompt-file <f>] [--model <m>] [--effort <e>] [--force]
                                   a fresh reviewer for one review: the first free one
   assistant [name] [--prompt-file <f>] [--force]
@@ -740,6 +744,30 @@ function cmdStop(ws: Workspace, argv: string[]) {
   if (said) console.log(`  ${said}`);
 }
 
+function cmdModel(ws: Workspace, argv: string[]) {
+  const { v, p } = args("model", argv, { model: { type: "string" }, effort: { type: "string" } }, [1, 1]);
+  const name = p[0] as string;
+  const update = launchOverrides(v);
+  if (!update.model && !update.effort) throw new UsageError("model: give at least one of --model or --effort");
+  const ag = agentOrDie(ws, name);
+  const be = backendFor(ag);
+  if (!be.setModel) throw new FactoryError(`${name} runs under ${be.name}, which does not support live model updates`);
+  const t = transportFor(ws, ag);
+  const s = findSession(t, name);
+  if (!t.alive(s)) throw new FactoryError(`${name} is not running, so its model cannot be updated`);
+  const r = t.setModel(name, update, s);
+  const parts: string[] = [];
+  if (r.queued) {
+    if (r.pendingModel) parts.push(`model=${r.pendingModel}`);
+    if (r.pendingEffort) parts.push(`effort=${r.pendingEffort}`);
+    console.log(`${name} (${s.id}): queued ${parts.join(" ") || "update"} (applied after the current turn)`);
+  } else {
+    if (update.model && r.model) parts.push(`model=${r.model}`);
+    if (update.effort && r.effort) parts.push(`effort=${r.effort}`);
+    console.log(`${name} (${s.id}): ${parts.join(" ") || "updated"}`);
+  }
+}
+
 // A review is always a fresh session, because a reviewer carrying a previous diff is the one thing
 // that makes two passes agree for the wrong reason. Reviewers are interchangeable, so this takes
 // the first free one in config order and refuses only when every one is occupied.
@@ -1191,6 +1219,7 @@ const COMMANDS: Record<string, (ws: Workspace, argv: string[]) => number | void 
   "sessions": cmdSessions,
   "dispatch": cmdDispatch,
   "stop": cmdStop,
+  "model": cmdModel,
   "wake": cmdWake,
   "review": cmdReview,
   "assistant": cmdAssistant,

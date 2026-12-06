@@ -6,8 +6,8 @@ import type { Session } from "../fleet.js";
 import { claudeEnv, detachedScoped } from "../scope.js";
 import { cgroupProcs, currentBoot, killAll, killTree, living, logTail, processStart, spawnDetached, stampMatches, stampString } from "../stacks/process.js";
 import { die, sleep } from "../util.js";
-import type { AgentBackend, LaunchSpec } from "./backend.js";
-import { allStates, type AgyState, enqueue, inbox, newId, projectDir, readState, scopeUnit, sessionCgroup, sessionDir, transcriptsDir, validId, writeJson } from "./agy-store.js";
+import type { AgentBackend, LaunchSpec, ModelUpdate, ModelUpdateResult } from "./backend.js";
+import { allStates, type AgyState, controlDir, controlResultPath, enqueue, enqueueControl, inbox, newId, projectDir, readControlResult, readState, scopeUnit, sessionCgroup, sessionDir, transcriptsDir, validId, writeJson } from "./agy-store.js";
 import { CAPABILITIES } from "./capabilities.js";
 import { renderSettings } from "../settings.js";
 import { ensureAgyHook } from "./agy-guard.js";
@@ -16,6 +16,8 @@ const SUPERVISOR = join(dirname(fileURLToPath(import.meta.url)), "agy-supervisor
 
 // How long a start waits for its supervisor to send the first prompt, or to fail.
 export const START_WAIT_MS = 60_000;
+// How long a live control request (e.g. setModel) waits for its supervisor to answer.
+export const CONTROL_WAIT_MS = 15_000;
 
 // Remote control and permission mode have no ACP counterpart: every call is put to the supervisor
 // whatever the mode, and `agy acp` takes no remote-control flag. Autocompact is enforced by the
@@ -172,6 +174,42 @@ export function deliver(s: Session, text: string, from?: string): void {
   enqueue(s.id, text, from);
 }
 
+// Update model and/or effort on a live session without stopping it. Applies immediately when idle,
+// or validates and queues for right after the current turn ends when mid-turn.
+export function setModel(s: Session, update: ModelUpdate, waitMs = CONTROL_WAIT_MS): ModelUpdateResult {
+  const who = s.name ?? s.id ?? "the session";
+  if (!validId(s.id) || !sessionAlive(s)) die(`${who} is not running, so its model cannot be updated`);
+  const model = update.model?.trim();
+  const effort = update.effort?.trim();
+  if (!model && !effort) die("at least one of model or effort is required");
+  const reqFile = enqueueControl(s.id, { op: "setModel", ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
+  const reqPath = join(controlDir(s.id), reqFile);
+  const resPath = controlResultPath(s.id, reqFile);
+  const check = () => {
+    const res = readControlResult(resPath);
+    if (!res) return null;
+    if (!res.ok) die(res.error ?? `${who}: failed to update model`);
+    if (!res.result) die(`${who}: supervisor returned an empty model update result`);
+    return res.result;
+  };
+  try {
+    for (const end = Date.now() + waitMs; Date.now() < end; sleep(25)) {
+      const got = check();
+      if (got) return got;
+      const st = readState(s.id);
+      if (!st || st.state === "stopped" || st.state === "failed" || !supervisorUp(st)) {
+        die(`${who} is no longer running${st?.error ? `: ${st.error}` : ""}`);
+      }
+    }
+    const got = check();
+    if (got) return got;
+    die(`${who}'s supervisor did not answer the model update within ${Math.round(waitMs / 1000)} s`);
+  } finally {
+    rmSync(reqPath, { force: true });
+    rmSync(resPath, { force: true });
+  }
+}
+
 export const antigravityBackend: AgentBackend = {
   name: "antigravity",
   ...CAPABILITIES.antigravity,
@@ -189,6 +227,7 @@ export const antigravityBackend: AgentBackend = {
     return renderSettings(ws, s, null);
   },
   deliver,
+  setModel,
   logsHint: (id) => `the supervisor's log, ${join(sessionDir(id), "supervisor.log")}`,
   transcriptsDir,
   projectDir,

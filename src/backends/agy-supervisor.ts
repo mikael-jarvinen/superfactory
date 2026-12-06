@@ -5,7 +5,8 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { AcpError, AcpPeer, PROTOCOL_VERSION } from "./acp.js";
-import { agyBin, agySettingsFile, type AgyState, enqueue, FIRST_PROMPT, inbox, inboxDir, scopeUnit, sessionCgroup, sessionDir, transcriptFile, validId, writeJson } from "./agy-store.js";
+import type { ModelUpdateResult } from "./backend.js";
+import { agyBin, agySettingsFile, type AgyState, controlDir, type ControlRequest, controlRequests, enqueue, FIRST_PROMPT, inbox, inboxDir, scopeUnit, sessionCgroup, sessionDir, transcriptFile, validId, writeControlResult, writeJson } from "./agy-store.js";
 import { agyHookMissing, BUILTIN_MCP_ENV, claudeCall, HOOK_LOG_ENV, hookDecisions, INTERNAL_TOOLS, loadRules, MCP_ENV, PROJECT_ENV, type Rules, ruling, RULES_ENV } from "./agy-guard.js";
 import { permissionOutcome, readOnly } from "./read-only.js";
 import { parseAutocompact } from "../config.js";
@@ -224,7 +225,7 @@ export function mcpServers(text: string | null): unknown[] {
 }
 
 // ACP's session config options, and the older models and modes fields some agents send instead.
-interface ConfigOption {
+export interface ConfigOption {
   id: string;
   name?: string;
   category?: string;
@@ -247,6 +248,38 @@ export function pickValue(o: ConfigOption, want: string): string | null {
 
 export const optionFor = (opts: ConfigOption[], category: string, ids: RegExp) =>
   opts.find((o) => o.category === category) ?? opts.find((o) => ids.test(o.id));
+
+export type ResolvedConfigSetting =
+  | { via: "config"; configId: string; value: string }
+  | { via: "model"; value: string };
+
+// Match and validate a model or effort request against the running agy's advertised configOptions
+// (or legacy availableModels). Shared between session start and live config updates.
+export function resolveConfigSetting(
+  opts: ConfigOption[],
+  availableModels: unknown,
+  agentName: string,
+  what: "model" | "effort",
+  want: string,
+  hints?: { notOffered?: string; noSetting?: string },
+): ResolvedConfigSetting {
+  const category = what === "model" ? "model" : "thought_level";
+  const ids = what === "model" ? /model/i : /think|effort|reason/i;
+  const offered = (on: string[]) =>
+    `${agentName}'s ${what} ${JSON.stringify(want)} is not one this agy offers; it offers ${on.join(", ")}${hints?.notOffered ? `. ${hints.notOffered}` : ""}`;
+  const o = optionFor(opts, category, ids);
+  if (o) {
+    const value = pickValue(o, want);
+    if (!value) throw new Error(offered(flat(o).map((x) => (x.name && x.name !== x.value ? `${x.value} (${x.name})` : x.value))));
+    return { via: "config", configId: o.id, value };
+  }
+  if (what === "model" && Array.isArray(availableModels)) {
+    const hit = availableModels.find((m: any) => [m.modelId, m.name].some((x) => typeof x === "string" && x.toLowerCase() === want.toLowerCase()));
+    if (!hit) throw new Error(offered(availableModels.map((m: any) => String(m.modelId))));
+    return { via: "model", value: hit.modelId as string };
+  }
+  throw new Error(`${agentName}'s ${what} ${JSON.stringify(want)} cannot be set: this agy offers no ${what} setting${hints?.noSetting ? `. ${hints.noSetting}` : ""}`);
+}
 
 const iso = () => new Date().toISOString();
 
@@ -301,6 +334,7 @@ export function modeOf(opts: unknown, modes: unknown): { current: unknown; offer
 export async function supervise(spec: SupervisorSpec): Promise<number> {
   const dir = sessionDir(spec.id);
   mkdirSync(inboxDir(spec.id), { recursive: true });
+  mkdirSync(controlDir(spec.id), { recursive: true });
   writeJson(join(dir, "spec.json"), spec);
   // Known limit: agy runs the hook as the agent's own user, with the agent's environment, so there
   // is nowhere the hook can log that the agent cannot write. A deny forged here for a call id it
@@ -313,11 +347,13 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
   const cgroup = sessionCgroup(spec.id, cg) ? cg : null;
   const st: AgyState = {
     id: spec.id, name: spec.name, kind: "background", backend: "antigravity", state: "starting", status: "busy", cwd: spec.cwd,
-    pid: process.pid, stamp: stampString(processStart(process.pid)), cgroup, agentPid: null, sessionId: null, model: spec.model ?? null, transcript: null,
+    pid: process.pid, stamp: stampString(processStart(process.pid)), cgroup, agentPid: null, sessionId: null, model: spec.model ?? null, effort: spec.effort ?? null, transcript: null,
     startedAt: Date.now(), updatedAt: iso(),
   };
   const save = (patch: Partial<AgyState> = {}) => {
     Object.assign(st, patch, { updatedAt: iso() });
+    if (st.pendingModel === undefined) delete st.pendingModel;
+    if (st.pendingEffort === undefined) delete st.pendingEffort;
     writeJson(join(dir, "state.json"), st);
   };
   const log = (s: string) => console.log(`${iso()} ${s}`);
@@ -521,6 +557,20 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     holding = holding.then(setDefault).catch((e) => fail(`agy moved the session to mode ${String(m.current)}, and it could not be set back to ${HELD_MODE}: ${(e as Error).message}`));
   };
 
+  let currentOpts: ConfigOption[] = [];
+  let availableModels: unknown = undefined;
+  const applyResolved = async (resolved: ResolvedConfigSetting): Promise<string> => {
+    if (resolved.via === "config") {
+      const r = await peer.request<{ configOptions?: unknown }>("session/set_config_option", { sessionId: st.sessionId, configId: resolved.configId, value: resolved.value });
+      if (Array.isArray(r?.configOptions)) currentOpts = r.configOptions as ConfigOption[];
+      return resolved.value;
+    }
+    await peer.request("session/set_model", { sessionId: st.sessionId, modelId: resolved.value });
+    return resolved.value;
+  };
+  const applySetting = async (what: "model" | "effort", want: string, hints?: { notOffered?: string; noSetting?: string }): Promise<string> =>
+    applyResolved(resolveConfigSetting(currentOpts, availableModels, spec.name, what, want, hints));
+
   const compactThreshold = parseAutocompact(spec.autocompact);
   const cooldownEnv = process.env.SF_AGY_COMPACT_COOLDOWN_MS !== undefined ? Number(process.env.SF_AGY_COMPACT_COOLDOWN_MS) : NaN;
   const compactor = compactThreshold !== null
@@ -577,6 +627,7 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
         hold({ current: u.currentModeId, offersDefault: true, via: "modes" });
         break;
       case "config_option_update":
+        if (Array.isArray(u.configOptions)) currentOpts = u.configOptions as ConfigOption[];
         hold(modeOf(u.configOptions, undefined));
         break;
     }
@@ -591,7 +642,136 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
   });
 
   let busy = false;
+  let drainingControl = false;
+  let controlAgain = false;
+  let pendingConfig: { model?: string; effort?: string } | null = null;
+  const curPending = (): { model?: string; effort?: string } | null => pendingConfig;
   let idleNudged = false;
+
+  const applyPendingConfig = async (): Promise<void> => {
+    while (pendingConfig && !ended && !stopping) {
+      const req = pendingConfig;
+      pendingConfig = null;
+      const appliedParts: string[] = [];
+      try {
+        if (req.model) {
+          st.model = await applySetting("model", req.model);
+          appliedParts.push(`model=${st.model}`);
+        }
+        if (req.effort) {
+          st.effort = await applySetting("effort", req.effort);
+          appliedParts.push(`effort=${st.effort}`);
+        }
+        log(`applied queued config update: ${appliedParts.join(" ")}`);
+      } catch (e) {
+        log(`queued config update failed${appliedParts.length ? ` (applied ${appliedParts.join(" ")})` : ""}: ${(e as Error).message}`);
+      }
+      const next = curPending();
+      save({
+        model: st.model,
+        effort: st.effort ?? null,
+        pendingModel: next?.model,
+        pendingEffort: next?.effort,
+      });
+    }
+  };
+
+  const handleControlReq = async (req: ControlRequest): Promise<void> => {
+    rmSync(join(controlDir(spec.id), req.file), { force: true });
+    if (ended || stopping) {
+      writeControlResult(spec.id, req.file, { ok: false, error: `${spec.name} is stopping` });
+      return;
+    }
+    if (!req.model && !req.effort) {
+      writeControlResult(spec.id, req.file, { ok: false, error: "at least one of model or effort is required" });
+      return;
+    }
+    // Validate both model and effort before applying or queuing either.
+    let resolvedModel: ResolvedConfigSetting | undefined;
+    let resolvedEffort: ResolvedConfigSetting | undefined;
+    try {
+      if (req.model) resolvedModel = resolveConfigSetting(currentOpts, availableModels, spec.name, "model", req.model);
+      if (req.effort) resolvedEffort = resolveConfigSetting(currentOpts, availableModels, spec.name, "effort", req.effort);
+    } catch (e) {
+      writeControlResult(spec.id, req.file, { ok: false, error: (e as Error).message });
+      return;
+    }
+    if (busy) {
+      pendingConfig = {
+        ...(pendingConfig ?? {}),
+        ...(resolvedModel ? { model: resolvedModel.value } : {}),
+        ...(resolvedEffort ? { effort: resolvedEffort.value } : {}),
+      };
+      save({ pendingModel: pendingConfig.model, pendingEffort: pendingConfig.effort });
+      const parts = [
+        ...(pendingConfig.model ? [`model=${pendingConfig.model}`] : []),
+        ...(pendingConfig.effort ? [`effort=${pendingConfig.effort}`] : []),
+      ];
+      log(`queued live config update (turn in flight): ${parts.join(" ")}`);
+      const result: ModelUpdateResult = {
+        applied: false,
+        queued: true,
+        model: st.model,
+        effort: st.effort ?? null,
+        ...(pendingConfig.model ? { pendingModel: pendingConfig.model } : {}),
+        ...(pendingConfig.effort ? { pendingEffort: pendingConfig.effort } : {}),
+      };
+      writeControlResult(spec.id, req.file, { ok: true, result });
+      return;
+    }
+    try {
+      const parts: string[] = [];
+      if (resolvedModel) {
+        st.model = await applyResolved(resolvedModel);
+        parts.push(`model=${st.model}`);
+      }
+      if (resolvedEffort) {
+        // Re-resolve against currentOpts in case changing model updated the available options.
+        const eff = resolveConfigSetting(currentOpts, availableModels, spec.name, "effort", req.effort!);
+        st.effort = await applyResolved(eff);
+        parts.push(`effort=${st.effort}`);
+      }
+      save({
+        model: st.model,
+        effort: st.effort ?? null,
+        pendingModel: pendingConfig?.model,
+        pendingEffort: pendingConfig?.effort,
+      });
+      log(`live config updated: ${parts.join(" ")}`);
+      writeControlResult(spec.id, req.file, {
+        ok: true,
+        result: { applied: true, queued: false, model: st.model, effort: st.effort ?? null },
+      });
+    } catch (e) {
+      save({ model: st.model, effort: st.effort ?? null });
+      writeControlResult(spec.id, req.file, { ok: false, error: (e as Error).message });
+    }
+  };
+
+  const drainControl = async (): Promise<void> => {
+    if (drainingControl) {
+      controlAgain = true;
+      return;
+    }
+    drainingControl = true;
+    try {
+      for (;;) {
+        controlAgain = false;
+        const batch = controlRequests(spec.id);
+        if (!batch.length) {
+          if (controlAgain) continue;
+          break;
+        }
+        for (const req of batch) {
+          await handleControlReq(req);
+        }
+      }
+    } finally {
+      drainingControl = false;
+    }
+    void pump();
+  };
+
   // The next message and its inbox file, which is removed only once its user line is written, so
   // a crash before then leaves it in the inbox.
   const takeInbox = (): { text: string; from?: string | null; file?: string } | null => {
@@ -603,11 +783,16 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     return m ? { text: m.text, from: m.from, file: join(inboxDir(spec.id), m.file) } : null;
   };
   const pump = async (): Promise<void> => {
-    if (busy || ended || stopping) return;
+    if (busy || ended || stopping || drainingControl) return;
     if (!queue.length && !inbox(spec.id).length) return;
     // Both checks come before a message leaves the inbox, so a session they end keeps it there.
     busy = true;
     await holding;
+    if (ended || stopping) {
+      busy = false;
+      return;
+    }
+    if (pendingConfig) await applyPendingConfig();
     if (ended || stopping) {
       busy = false;
       return;
@@ -640,6 +825,7 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
       log(`prompt failed: ${(e as Error).message}`);
       line({ type: "turn-end", stopReason: "error", model: st.model, error: (e as Error).message });
     }
+    if (!ended && !stopping && pendingConfig) await applyPendingConfig();
     busy = false;
     if (ended) return;
     let compactQueued = false;
@@ -674,7 +860,7 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
         queue.push({ text: idleText(work), from: "idle-work" });
       }
     }
-    void pump();
+    void drainControl();
   };
 
   try {
@@ -710,27 +896,14 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
       if (typeof setup?.sessionId !== "string") throw new Error("session/new gave no sessionId");
       st.sessionId = setup.sessionId;
     }
-    const opts: ConfigOption[] = Array.isArray(setup?.configOptions) ? setup.configOptions : [];
+    currentOpts = Array.isArray(setup?.configOptions) ? setup.configOptions : [];
+    availableModels = setup?.models?.availableModels;
     // The agy that runs is the only list of its models: factory.toml's model is checked here.
-    const offered = (what: string, want: string, on: string[]) =>
-      `${spec.name}'s ${what} ${JSON.stringify(want)} is not one this agy offers; it offers ${on.join(", ")}. Set ${what} in factory.toml to one of them`;
-    const set = async (what: "model" | "effort", want: string, category: string, ids: RegExp) => {
-      const o = optionFor(opts, category, ids);
-      if (o) {
-        const value = pickValue(o, want);
-        if (!value) throw new Error(offered(what, want, flat(o).map((x) => (x.name && x.name !== x.value ? `${x.value} (${x.name})` : x.value))));
-        await peer.request("session/set_config_option", { sessionId: st.sessionId, configId: o.id, value });
-        return value;
-      }
-      const models = setup?.models?.availableModels;
-      if (what === "model" && Array.isArray(models)) {
-        const hit = models.find((m: any) => [m.modelId, m.name].some((x) => typeof x === "string" && x.toLowerCase() === want.toLowerCase()));
-        if (!hit) throw new Error(offered(what, want, models.map((m: any) => String(m.modelId))));
-        await peer.request("session/set_model", { sessionId: st.sessionId, modelId: hit.modelId });
-        return hit.modelId as string;
-      }
-      throw new Error(`${spec.name}'s ${what} ${JSON.stringify(want)} cannot be set: this agy offers no ${what} setting. Take ${what} out of ${spec.name}'s entry in factory.toml`);
-    };
+    const startSet = (what: "model" | "effort", want: string) =>
+      applySetting(what, want, {
+        notOffered: `Set ${what} in factory.toml to one of them`,
+        noSetting: `Take ${what} out of ${spec.name}'s entry in factory.toml`,
+      });
     // A session that reports no mode is held through its updates.
     const mode = modeOf(setup?.configOptions, setup?.modes);
     if (mode) modeVia = mode.via === "config" ? { via: "config", id: mode.id } : { via: "modes" };
@@ -738,12 +911,12 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
       if (!mode.offersDefault) throw new Error(`agy is in mode ${String(mode.current)} and offers no "${HELD_MODE}" mode`);
       await setDefault();
     }
-    if (spec.model) st.model = await set("model", spec.model, "model", /model/i);
-    if (spec.effort) await set("effort", spec.effort, "thought_level", /think|effort|reason/i);
+    if (spec.model) st.model = await startSet("model", spec.model);
+    if (spec.effort) st.effort = await startSet("effort", spec.effort);
     transcript = transcriptFile(spec.cwd, st.sessionId!);
     mkdirSync(dirname(transcript), { recursive: true });
     appendFileSync(transcript, JSON.stringify({ type: "agent-name", agentName: spec.name, sessionId: st.sessionId }) + "\n");
-    save({ transcript, model: st.model });
+    save({ transcript, model: st.model, effort: st.effort ?? null });
     setStatus("SessionStart");
     log(`session ${st.sessionId}${spec.load ? " (loaded)" : ""}, transcript ${transcript}`);
     if (spec.role === "lead" && spec.workspace) {
@@ -772,9 +945,11 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     return end;
   }
 
+  watch(controlDir(spec.id), () => void drainControl()).on("error", () => {});
+  setInterval(() => void drainControl(), 500).unref();
   watch(inboxDir(spec.id), () => void pump()).on("error", () => {});
   setInterval(() => void pump(), 2000).unref();
-  void pump();
+  await drainControl();
   const keep = setInterval(() => {}, 1 << 30);
   const code = await end;
   clearInterval(keep);

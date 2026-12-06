@@ -38,6 +38,7 @@ function fake(sessions: Session[]) {
       stopped.push(id);
     },
     deliver: () => assert.fail("not used"),
+    setModel: () => assert.fail("not used"),
     worktree: () => assert.fail("not used"),
     worktreeLeft: () => assert.fail("not used"),
     removeWorktree: () => assert.fail("not used"),
