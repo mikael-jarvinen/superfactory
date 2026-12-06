@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openWorkspace } from "../src/workspace.js";
 import { handleMcpRequest, deliverFleetMessage } from "../src/mcp.js";
@@ -179,5 +180,87 @@ test("factory MCP handles initialize, tools/list, and primary relay for worker h
     assert.ok((fleet as any).result.content[0].text.includes("idle/done"));
   } finally {
     child.kill();
+  }
+});
+
+test("deliverFleetMessage routes same-host worker peer wakes through the host daemon", async () => {
+  const token = "t".repeat(40);
+  const dir = tempWorkspace(TOML);
+  const logFile = join(dir, "daemon-reqs.jsonl");
+  writeFileSync(logFile, "");
+  writeFileSync(join(dir, "tok"), token + "\n");
+  writeFileSync(join(dir, "daemon.toml"), "[daemon]\nport = 8787\n");
+  writeFileSync(join(dir, "workspace.toml"), "[human]\nname = \"Alex\"\n");
+  const hash = [join(dir, "daemon.toml"), join(dir, "workspace.toml")]
+    .reduce((h, p) => h.update(readFileSync(p)), createHash("sha256"))
+    .digest("hex");
+  const srvScript = `
+    import { createServer } from "node:http";
+    import { appendFileSync } from "node:fs";
+    const { TOKEN, HASH, LOG } = process.env;
+    const sessions = [];
+    createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const parsed = body ? JSON.parse(body) : null;
+        appendFileSync(LOG, JSON.stringify({ method: req.method, url: req.url, body: parsed }) + "\\n");
+        const send = (code, v) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(v)); };
+        if (req.headers.authorization !== "Bearer " + TOKEN) return send(401, { error: "bad token" });
+        if (req.headers["x-factory-hash"] !== HASH) return send(409, { error: "config drift", hash: HASH });
+        if (req.method === "GET" && req.url.startsWith("/agents")) return send(200, { sessions });
+        if (req.method === "POST" && req.url === "/agents/vesta/start") {
+          sessions.push({ id: "v1", name: "vesta", kind: "background", state: "idle", alive: true, cwd: parsed?.cwd });
+          return send(200, { id: "v1" });
+        }
+        if (req.method === "POST" && req.url === "/agents/vesta/deliver") return send(200, {});
+        send(404, { error: "no such route" });
+      });
+    }).listen(0, "127.0.0.1", function () { console.log(this.address().port); });
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", srvScript], {
+    env: { ...process.env, TOKEN: token, HASH: hash, LOG: logFile },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    child.stdout.once("data", (d) => resolve(Number(String(d).trim())));
+    child.once("error", reject);
+    child.once("exit", (c) => reject(new Error(`fake daemon exited ${c}`)));
+  });
+  try {
+    writeFileSync(join(dir, "factory.toml"), TOML.replace("[tracker]", `[roles.assistant]
+cwd = "assistants"
+permission_mode = "auto"
+settings = "readonly"
+
+[[agents]]
+name = "vesta"
+role = "assistant"
+backend = "antigravity"
+host = "far"
+cwd = "/far/vesta"
+
+[tracker]`) + `\n[hosts.far]\nssh = "far"\nurl = "http://127.0.0.1:${port}"\ntoken_file = "tok"\nhash_files = ["daemon.toml", "workspace.toml"]\n`);
+    const ws = openWorkspace(dir, {});
+
+    // Off peer on same host: wakes through far's daemon, then delivers through far's daemon.
+    const r1 = deliverFleetMessage(ws, "rae", "vesta", "check the build", { fromHost: "far", waitS: 10 });
+    assert.deepEqual(r1, { ok: true, text: "Delivered to vesta (v1) after a fresh start." });
+
+    // Live peer on same host: delivers through far's daemon without starting again.
+    const r2 = deliverFleetMessage(ws, "rae", "vesta", "follow up", { fromHost: "far", waitS: 10 });
+    assert.deepEqual(r2, { ok: true, text: "Delivered to vesta (v1)." });
+
+    const reqs = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { method: string; url: string; body: Record<string, unknown> | null });
+    const starts = reqs.filter((q) => q.method === "POST" && q.url === "/agents/vesta/start");
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0]!.body?.cwd, "/far/vesta");
+    const delivers = reqs.filter((q) => q.method === "POST" && q.url === "/agents/vesta/deliver");
+    assert.equal(delivers.length, 2);
+    assert.deepEqual(delivers[0]!.body, { id: "v1", text: "Message from rae:\n\ncheck the build", from: "rae" });
+    assert.deepEqual(delivers[1]!.body, { id: "v1", text: "Message from rae:\n\nfollow up", from: "rae" });
+  } finally {
+    child.kill();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

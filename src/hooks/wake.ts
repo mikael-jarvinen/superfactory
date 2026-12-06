@@ -20,7 +20,7 @@ import { iso, wakeHookLog } from "../failures.js";
 import { firstAgentName } from "../agent-name.js";
 import { backend, backendFor } from "../backends/index.js";
 import { lead } from "../fleet.js";
-import { localFor, transportFor } from "../transport.js";
+import { transportFor } from "../transport.js";
 import { WAKE_SETTLE_S, wake } from "../wake.js";
 import { openWorkspace, resolveWorkspace } from "../workspace.js";
 
@@ -139,7 +139,7 @@ export function hook(argv: string[], input: string, workspace?: string): HookRes
   const settle = !fromHost && agent.host ? settleS : 0;
   // Everything, the settle included, ends 5 s before the hook would be killed.
   const deadline = t0 + (timeoutS - 5 - settle) * 1000;
-  const t = fromHost ? localFor(agent.backend) : transportFor(ws, agent);
+  const t = transportFor(ws, agent);
   let w;
   try {
     w = wake(ws, agent, { waitS, deadline, t });

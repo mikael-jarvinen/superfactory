@@ -6,7 +6,7 @@ import { backendFor } from "./backends/index.js";
 import { fleetLines } from "./fleet.js";
 import { recipient } from "./hooks/wake.js";
 import { primaryFleet, primaryMessage, Unreachable } from "./remote.js";
-import { localFor, transportFor } from "./transport.js";
+import { transportFor } from "./transport.js";
 import { wake } from "./wake.js";
 import type { Workspace } from "./workspace.js";
 
@@ -38,7 +38,7 @@ export function deliverFleetMessage(
       return { ok: false, error: e instanceof Unreachable ? e.message : (e as Error).message };
     }
   }
-  const t = fromHost ? localFor(agent.backend) : transportFor(ws, agent);
+  const t = transportFor(ws, agent);
   const b = backendFor(agent);
   if (!b.deliver)
     return { ok: false, error: `${agent.name} runs on ${b.name}, which does not take delivered messages through factory MCP.` };
