@@ -15,7 +15,7 @@ import { ListingTimedOut, Unreachable } from "../src/remote.js";
 import type { StartRequest, Transport } from "../src/transport.js";
 import * as T from "../src/tickets/store.js";
 import { trackerTitle } from "../src/tracker/title.js";
-import { wake } from "../src/wake.js";
+import { wake, wakeFor } from "../src/wake.js";
 import { queueStateFile } from "../src/watchers/queue.js";
 import { openWorkspace } from "../src/workspace.js";
 import { factory, startFakeHostDaemon, TOML, tempWorkspace } from "./helpers.js";
@@ -459,6 +459,26 @@ test("a wake behind another start waits for it, then finds its session live and 
   assert.equal(w.is, "live", JSON.stringify(w));
   assert.equal((w as { s: { id: string } }).s.id, "first");
   assert.deepEqual(starts(), [], "no second session under the name");
+});
+test("same-host fallback re-checks liveness under startLock and starts none if a concurrent local start succeeded", { skip: noFlock }, (t) => {
+  const { ws: dir, put, starts } = fakeFleet(HOSTED_TOML);
+  writeFileSync(
+    join(dir, "factory.toml"),
+    HOSTED_TOML.replace('cwd = "/far/rae"', `cwd = "${join(dir, "reviewers")}"`).replace('token_file = "token"', 'token_file = "missing-token"'),
+  );
+  const ws = openWorkspace(dir, {});
+  // A concurrent `factory wake rae` holds start-rae.lock and lists rae live just before releasing it.
+  writeFileSync(join(dir, "rae-row.json"), JSON.stringify([sess("first", "rae", { state: "idle" })]));
+  holdStartLock(ws, "rae", 800, `cp ${join(dir, "rae-row.json")} ${join(dir, "live.json")}`);
+  put("live.json", []);
+  useClaude(t, dir);
+  const rae = agentOrDie(ws, "rae");
+  const t0 = Date.now();
+  const w = wake(ws, rae, wakeFor(ws, rae, "far").wakeOpts);
+  assert.ok(Date.now() - t0 >= 600, "waited on startLock for the concurrent local start");
+  assert.ok(w.is === "started" || w.is === "live", JSON.stringify(w));
+  assert.equal(w.s.id, "first");
+  assert.deepEqual(starts(), [], "fallback must not start a duplicate session after startLock holder made rae live");
 });
 test("a dispatch's start waits on the agent's start lock too", { skip: noFlock }, () => {
   const { ws: dir, starts } = fakeFleet();

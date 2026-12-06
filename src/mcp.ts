@@ -6,8 +6,7 @@ import { backendFor } from "./backends/index.js";
 import { fleetLines } from "./fleet.js";
 import { recipient } from "./hooks/wake.js";
 import { primaryFleet, primaryMessage, Unreachable } from "./remote.js";
-import { transportFor } from "./transport.js";
-import { sameHostTransport, sameHostWakeLock, wake } from "./wake.js";
+import { wake, wakeFor } from "./wake.js";
 import type { Workspace } from "./workspace.js";
 
 export type DeliverResult = { ok: true; text: string } | { ok: false; error: string };
@@ -38,12 +37,11 @@ export function deliverFleetMessage(
       return { ok: false, error: e instanceof Unreachable ? e.message : (e as Error).message };
     }
   }
-  const sameHost = Boolean(fromHost && agent.host === fromHost);
-  const t = sameHost ? sameHostTransport(ws, agent) : transportFor(ws, agent);
   const b = backendFor(agent);
   if (!b.deliver)
     return { ok: false, error: `${agent.name} runs on ${b.name}, which does not take delivered messages through factory MCP.` };
-  const w = wake(ws, agent, { t, waitS: opts.waitS ?? 60, ...(sameHost ? { lockPath: sameHostWakeLock(ws, agent.name) } : {}) });
+  const { t, wakeOpts } = wakeFor(ws, agent, fromHost);
+  const w = wake(ws, agent, { ...wakeOpts, waitS: opts.waitS ?? 60 });
   if (w.is === "unknown") return { ok: false, error: `${agent.name}'s session could not be listed (${w.why}), so the message was not delivered. Try again shortly.` };
   if (w.is === "failed") return { ok: false, error: `${agent.name} is off and did not start: ${w.why.replace(/\.$/, "")}. The message was not delivered.` };
   try {
