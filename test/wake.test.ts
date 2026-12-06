@@ -15,10 +15,10 @@ import { ListingTimedOut, Unreachable } from "../src/remote.js";
 import type { StartRequest, Transport } from "../src/transport.js";
 import * as T from "../src/tickets/store.js";
 import { trackerTitle } from "../src/tracker/title.js";
-import { wake } from "../src/wake.js";
+import { wake, wakeFor } from "../src/wake.js";
 import { queueStateFile } from "../src/watchers/queue.js";
 import { openWorkspace } from "../src/workspace.js";
-import { factory, TOML, tempWorkspace } from "./helpers.js";
+import { factory, startFakeHostDaemon, TOML, tempWorkspace } from "./helpers.js";
 
 const ASSISTANT_TOML = TOML.replace("[tracker]", `[roles.assistant]
 cwd = "assistants"
@@ -228,21 +228,82 @@ test("factory assistant <name> starts an assistant that is off fresh, and leaves
   assert.match(r.stdout, /vega is already running \(new1\); send it the task by message/);
   assert.equal(starts().length, 1);
 });
-test("a session on a host wakes only agents on its own host, and lets a message to any other through", () => {
-  const { ws, put, calls } = fakeFleet(HOSTED_TOML);
+test("a session on a host wakes only agents on its own host, via the host's daemon, and lets a message to any other through", async () => {
+  const { ws, calls, starts } = fakeFleet(HOSTED_TOML);
   // the lead and bea are on the primary, which a host cannot list: nothing is asked, the send goes
   for (const to of ["ada", "bea"]) {
     const r = wakeHook(ws, to, ["--from-host", "far"]);
     assert.equal(r.status, 0, `${to}: ${r.stderr}`);
   }
   assert.deepEqual(calls(), []);
-  // rae is on far too, so far's own claude starts it, with no settle, in its cwd there
-  writeFileSync(join(ws, "factory.toml"), HOSTED_TOML.replace('cwd = "/far/rae"', `cwd = "${join(ws, "reviewers")}"`));
-  const t0 = Date.now();
-  const r = wakeHook(ws, "rae", ["--from-host", "far"]);
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(calls().filter((c) => c.startsWith("--bg") && c.includes("--name rae")).length, 1);
-  assert.ok(Date.now() - t0 < 10_000, "no settle for a wake on the sender's own machine");
+  // rae is on far too: same-host listing stays local, start routes through far's daemon, with no cross-machine settle
+  const daemon = await startFakeHostDaemon(ws, {
+    tokenFile: "token",
+    startId: "r1",
+    onStartWrite: [{ path: join(ws, "live.json"), content: JSON.stringify([{ id: "r1", name: "rae", kind: "background", state: "idle", pid: process.pid, cwd: "/far/rae" }]) }],
+  });
+  try {
+    writeFileSync(join(ws, "factory.toml"), HOSTED_TOML.replace("http://127.0.0.1:9", daemon.url));
+    const t0 = Date.now();
+    const r = wakeHook(ws, "rae", ["--from-host", "far"]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(starts(), [], "same-host start must route through the host daemon, not localFor");
+    const reqs = daemon.requests();
+    assert.equal(reqs.filter((q) => q.method === "GET" && q.url.startsWith("/agents")).length, 0, "same-host listing stays local");
+    const daemonStarts = reqs.filter((q) => q.method === "POST" && q.url === "/agents/rae/start");
+    assert.equal(daemonStarts.length, 1);
+    assert.equal(daemonStarts[0]!.body?.cwd, "/far/rae");
+    assert.ok(Date.now() - t0 < 10_000, "no settle for a wake on the sender's own machine");
+
+    // Once live, a second same-host wake sees it locally without hitting the daemon at all.
+    const r2 = wakeHook(ws, "rae", ["--from-host", "far"]);
+    assert.equal(r2.status, 0, r2.stderr);
+    assert.equal(daemon.requests().length, reqs.length, "already-live same-host peer must not call the daemon");
+  } finally {
+    daemon.close();
+  }
+});
+
+test("same-host Claude wake falls back to localFor on config drift or unreadable token, and blocks with exit 2 on daemon HTTP 500", async () => {
+  // 1) Daemon returns 409 config drift: falls back to localFor so rae still wakes.
+  {
+    const { ws, starts } = fakeFleet(HOSTED_TOML.replace('cwd = "/far/rae"', 'cwd = "reviewers"'));
+    const daemon = await startFakeHostDaemon(ws, { tokenFile: "token", expectHash: "0".repeat(64) });
+    try {
+      writeFileSync(join(ws, "factory.toml"), HOSTED_TOML.replace('cwd = "/far/rae"', `cwd = "${join(ws, "reviewers")}"`).replace("http://127.0.0.1:9", daemon.url));
+      const r = wakeHook(ws, "rae", ["--from-host", "far"]);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(starts().length, 1, "409 config drift should fall back to localFor.start");
+    } finally {
+      daemon.close();
+    }
+  }
+  // 2) Unreadable/missing token_file (e.g. primary-only path or HOME-shifted ~): falls back to localFor.
+  {
+    const { ws, starts } = fakeFleet(HOSTED_TOML);
+    writeFileSync(
+      join(ws, "factory.toml"),
+      HOSTED_TOML.replace('cwd = "/far/rae"', `cwd = "${join(ws, "reviewers")}"`).replace('token_file = "token"', 'token_file = "missing-token"'),
+    );
+    const r = wakeHook(ws, "rae", ["--from-host", "far"]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(starts().length, 1, "missing token_file should fall back to localFor.start");
+  }
+  // 3) Daemon is reachable, authorized, and hash-matched, but POST /agents/rae/start returns HTTP 500:
+  //    PreToolUse must block with exit 2 and the error reason (never silent exit 0).
+  {
+    const { ws, starts } = fakeFleet(HOSTED_TOML);
+    const daemon = await startFakeHostDaemon(ws, { tokenFile: "token", startStatus: 500, startError: "spawn boom" });
+    try {
+      writeFileSync(join(ws, "factory.toml"), HOSTED_TOML.replace("http://127.0.0.1:9", daemon.url));
+      const r = wakeHook(ws, "rae", ["--from-host", "far"]);
+      assert.equal(r.status, 2, `expected exit 2, got ${r.status} stderr=${r.stderr}`);
+      assert.match(r.stderr, /rae is off and did not start: host far daemon failed to start rae: HTTP 500 spawn boom/);
+      assert.deepEqual(starts(), [], "daemon HTTP 500 must not silently fall back");
+    } finally {
+      daemon.close();
+    }
+  }
 });
 
 test("the wake hook answers inside its timeout: a start that hangs, or a session that never lists live, blocks in time", () => {
@@ -398,6 +459,26 @@ test("a wake behind another start waits for it, then finds its session live and 
   assert.equal(w.is, "live", JSON.stringify(w));
   assert.equal((w as { s: { id: string } }).s.id, "first");
   assert.deepEqual(starts(), [], "no second session under the name");
+});
+test("same-host fallback re-checks liveness under startLock and starts none if a concurrent local start succeeded", { skip: noFlock }, (t) => {
+  const { ws: dir, put, starts } = fakeFleet(HOSTED_TOML);
+  writeFileSync(
+    join(dir, "factory.toml"),
+    HOSTED_TOML.replace('cwd = "/far/rae"', `cwd = "${join(dir, "reviewers")}"`).replace('token_file = "token"', 'token_file = "missing-token"'),
+  );
+  const ws = openWorkspace(dir, {});
+  // A concurrent `factory wake rae` holds start-rae.lock and lists rae live just before releasing it.
+  writeFileSync(join(dir, "rae-row.json"), JSON.stringify([sess("first", "rae", { state: "idle" })]));
+  holdStartLock(ws, "rae", 800, `cp ${join(dir, "rae-row.json")} ${join(dir, "live.json")}`);
+  put("live.json", []);
+  useClaude(t, dir);
+  const rae = agentOrDie(ws, "rae");
+  const t0 = Date.now();
+  const w = wake(ws, rae, wakeFor(ws, rae, "far").wakeOpts);
+  assert.ok(Date.now() - t0 >= 600, "waited on startLock for the concurrent local start");
+  assert.ok(w.is === "started" || w.is === "live", JSON.stringify(w));
+  assert.equal(w.s.id, "first");
+  assert.deepEqual(starts(), [], "fallback must not start a duplicate session after startLock holder made rae live");
 });
 test("a dispatch's start waits on the agent's start lock too", { skip: noFlock }, () => {
   const { ws: dir, starts } = fakeFleet();

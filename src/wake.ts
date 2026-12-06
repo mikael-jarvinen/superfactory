@@ -12,13 +12,14 @@
 // 10 s more to be addressable from another machine, hence WAKE_SETTLE_S.
 import type { Agent } from "./config.js";
 import { closeSync } from "node:fs";
+import { join } from "node:path";
 import { findSession, type Session } from "./fleet.js";
-import { assistantPrompt, launch, leadPrompt, reviewerPrompt, roleAppendix, roleOf, startLock } from "./launch.js";
-import { tryLock } from "./tickets/lock.js";
+import { assistantPrompt, launch, leadPrompt, reviewerPrompt, roleAppendix, roleOf, START_LOCK_WAIT_MS, startLock } from "./launch.js";
+import { tryLock, withLock } from "./tickets/lock.js";
 import { freshCommand } from "./stopped.js";
 import { ask, CHILD_SLACK_MS, Unreachable } from "./remote.js";
 import { LISTING_TIMEOUT_MS } from "./backends/claude.js";
-import { type Transport, transportFor } from "./transport.js";
+import { localFor, type Transport, transportFor } from "./transport.js";
 import { FactoryError, sleep } from "./util.js";
 import type { Workspace } from "./workspace.js";
 
@@ -40,6 +41,73 @@ export interface WakeOptions {
   // Epoch ms by which wake must have answered, for a caller with a timeout (the hook). No step
   // starts that could run past it; running out of time is failed, with why.
   deadline?: number;
+  // Alternate lock path, e.g. for same-host daemon wakes so start-<name>.lock is never held
+  // across a synchronous POST /agents/<name>/start to a daemon sharing ws.runDir.
+  lockPath?: string;
+}
+
+// Separate lock for same-host worker wakes so start-<name>.lock is never held while calling
+// POST /agents/<name>/start on the daemon sharing ws.runDir (preventing self-deadlock if the
+// daemon also takes startLock).
+export const sameHostWakeLock = (ws: Workspace, name: string) => join(ws.runDir, `wake-${name}.lock`);
+
+// Transport for a same-host peer wake/delivery on a worker machine (`fromHost === agent.host`).
+// Listings and deliveries stay local (instant, no daemon token/hash/config-drift dependency, and
+// local deliver never eats into WAKE_HOOK_TIMEOUT_S). Starting an off peer tries the host daemon
+// first so daemon env (gitEnv, clean process.env) is applied and caller env vars are not leaked;
+// if the daemon is not self-reachable from this worker session (missing/unreadable token_file or
+// hash_files, network error, 401, or 409 config drift), it falls back to localFor under startLock,
+// re-checking whether the agent became live while waiting for startLock so a concurrent local start
+// never produces a duplicate session. An explicit daemon start failure (other non-2xx such as
+// HTTP 500) is surfaced as a FactoryError so wake() reports "failed" instead of silently returning
+// "unknown".
+export function sameHostTransport(ws: Workspace, agent: Agent): Transport {
+  const loc = localFor(agent.backend);
+  if (!agent.host) return loc;
+  const rem = transportFor(ws, agent);
+  return {
+    ...loc,
+    start(req) {
+      const t0 = Date.now();
+      try {
+        return rem.start(req);
+      } catch (e) {
+        if (e instanceof Unreachable) {
+          if (e.httpStatus === undefined || e.httpStatus === 401 || e.httpStatus === 409) {
+            const remaining = req.timeoutMs !== undefined ? req.timeoutMs - (Date.now() - t0) : undefined;
+            if (remaining !== undefined && remaining < 1_000) {
+              throw new FactoryError(`host ${agent.host} daemon unreachable (${e.why}) and out of time for local fallback`);
+            }
+            return withLock(startLock(ws, agent.name), () => {
+              const live = ask(() => findSession(loc, agent.name));
+              if (live instanceof Unreachable) throw live;
+              if (loc.alive(live)) return live.id ?? "?";
+              const left = req.timeoutMs !== undefined ? req.timeoutMs - (Date.now() - t0) : undefined;
+              if (left !== undefined && left < 1_000) {
+                throw new FactoryError(`host ${agent.host} daemon unreachable (${e.why}) and out of time for local fallback`);
+              }
+              return loc.start(left !== undefined ? { ...req, timeoutMs: left } : req);
+            }, remaining ?? START_LOCK_WAIT_MS);
+          }
+          throw new FactoryError(`host ${agent.host} daemon failed to start ${agent.name}: ${e.why}`);
+        }
+        throw e;
+      }
+    },
+  };
+}
+
+// Transport and wake options for a caller that may be running on a worker host (`fromHost`).
+// When the recipient is on the same host, listings and deliveries stay local, starts go through the
+// host daemon with local fallback, and the wake lock is separate from startLock.
+export function wakeFor(
+  ws: Workspace,
+  agent: Agent,
+  fromHost: string | undefined,
+): { t: Transport; wakeOpts: Pick<WakeOptions, "t" | "lockPath"> } {
+  const sameHost = Boolean(fromHost && agent.host === fromHost);
+  const t = sameHost ? sameHostTransport(ws, agent) : transportFor(ws, agent);
+  return { t, wakeOpts: { t, ...(sameHost ? { lockPath: sameHostWakeLock(ws, agent.name) } : {}) } };
 }
 
 // The first prompt of a session wake may start, or null for a role that starts on an item.
@@ -57,7 +125,7 @@ export function firstPrompt(ws: Workspace, agent: Agent): string | null {
 // second session under the same name.
 export function wake(ws: Workspace, agent: Agent, o: WakeOptions = {}): Woken {
   const left = () => (o.deadline ?? Infinity) - Date.now();
-  const lock = startLock(ws, agent.name);
+  const lock = o.lockPath ?? startLock(ws, agent.name);
   let fd: number | null;
   try {
     while ((fd = tryLock(lock)) === null) {

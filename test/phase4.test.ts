@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openWorkspace } from "../src/workspace.js";
 import { handleMcpRequest, deliverFleetMessage } from "../src/mcp.js";
@@ -13,7 +13,7 @@ import { costOf } from "../src/board/weekly.js";
 import { claudeCall, loadRules } from "../src/backends/agy-guard.js";
 import { tripped } from "../src/backends/agy-supervisor.js";
 import { roleOf } from "../src/launch.js";
-import { TOML, tempWorkspace } from "./helpers.js";
+import { startFakeHostDaemon, TOML, tempWorkspace } from "./helpers.js";
 
 test("pages store and board /pages routes publish, list, serve assets, and remove", async () => {
   const dir = tempWorkspace(TOML + `\n[board]\nhost = "127.0.0.1"\nport = 8788\npublic_url = "https://board.example.ts.net"\n`);
@@ -179,5 +179,99 @@ test("factory MCP handles initialize, tools/list, and primary relay for worker h
     assert.ok((fleet as any).result.content[0].text.includes("idle/done"));
   } finally {
     child.kill();
+  }
+});
+
+test("deliverFleetMessage routes same-host worker starts through the host daemon, keeps listing/deliver local, handles daemon errors, and uses localFor for primary agents", async () => {
+  const dir = tempWorkspace(TOML);
+  const agyHome = join(dir, "agy-home");
+  const prevAgyHome = process.env.SF_AGY_HOME;
+  process.env.SF_AGY_HOME = agyHome;
+  const v1Id = "agy-000000000001";
+  const p1Id = "agy-000000000002";
+  const statePath = join(agyHome, "sessions", v1Id, "state.json");
+  const inboxDir = join(agyHome, "sessions", v1Id, "inbox");
+  const daemon = await startFakeHostDaemon(dir, {
+    tokenFile: "tok",
+    startId: v1Id,
+    onStartWrite: [{
+      path: statePath,
+      content: JSON.stringify({ id: v1Id, name: "vesta", kind: "background", backend: "antigravity", state: "done", status: "idle", pid: 0, stamp: null, cwd: "{{CWD}}" }).replace('"pid":0', '"pid":{{PID}}'),
+    }],
+  });
+  const baseToml = TOML.replace("[tracker]", `[roles.assistant]
+cwd = "assistants"
+permission_mode = "auto"
+settings = "readonly"
+
+[[agents]]
+name = "vesta"
+role = "assistant"
+backend = "antigravity"
+host = "far"
+cwd = "/far/vesta"
+
+[tracker]`);
+  try {
+    writeFileSync(join(dir, "factory.toml"), baseToml + `\n[hosts.far]\nssh = "far"\nurl = "${daemon.url}"\ntoken_file = "tok"\nhash_files = ["daemon.toml", "workspace.toml"]\n`);
+    const ws = openWorkspace(dir, {});
+
+    // 1) Off peer on same host: starts through far's daemon, lists & delivers locally.
+    const r1 = deliverFleetMessage(ws, "rae", "vesta", "check the build", { fromHost: "far", waitS: 10 });
+    assert.deepEqual(r1, { ok: true, text: `Delivered to vesta (${v1Id}) after a fresh start.` });
+
+    // 2) Live peer on same host: delivers locally without hitting the daemon again.
+    const r2 = deliverFleetMessage(ws, "rae", "vesta", "follow up", { fromHost: "far", waitS: 10 });
+    assert.deepEqual(r2, { ok: true, text: `Delivered to vesta (${v1Id}).` });
+
+    const reqs = daemon.requests();
+    assert.equal(reqs.filter((q) => q.method === "GET" && q.url.startsWith("/agents")).length, 0, "same-host listing stays local");
+    assert.equal(reqs.filter((q) => q.method === "POST" && q.url === "/agents/vesta/deliver").length, 0, "same-host deliver stays local");
+    const starts = reqs.filter((q) => q.method === "POST" && q.url === "/agents/vesta/start");
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0]!.body?.cwd, "/far/vesta");
+
+    const inboxFiles = readdirSync(inboxDir).sort();
+    assert.equal(inboxFiles.length, 2);
+    const msgs = inboxFiles.map((f) => JSON.parse(readFileSync(join(inboxDir, f), "utf8")) as { text: string; from?: string });
+    assert.deepEqual(msgs.map((m) => ({ text: m.text, from: m.from })), [
+      { text: "Message from rae:\n\ncheck the build", from: "rae" },
+      { text: "Message from rae:\n\nfollow up", from: "rae" },
+    ]);
+
+    // 3) Already-live same-host peer still receives local delivery even if [hosts.far] has
+    //    unreadable token_file / primary-only URL.
+    writeFileSync(join(dir, "factory.toml"), baseToml + `\n[hosts.far]\nssh = "far"\nurl = "http://127.0.0.1:9"\ntoken_file = "missing-tok"\nhash_files = ["daemon.toml", "workspace.toml"]\n`);
+    const wsBrokenHost = openWorkspace(dir, {});
+    const r3 = deliverFleetMessage(wsBrokenHost, "rae", "vesta", "still live", { fromHost: "far", waitS: 10 });
+    assert.deepEqual(r3, { ok: true, text: `Delivered to vesta (${v1Id}).` });
+
+    // 4) Daemon HTTP 500 on same-host start returns a clear error (not silent/unknown).
+    rmSync(join(agyHome, "sessions", v1Id), { recursive: true, force: true });
+    const badDaemon = await startFakeHostDaemon(dir, { tokenFile: "tok", startStatus: 500, startError: "daemon boom" });
+    try {
+      writeFileSync(join(dir, "factory.toml"), baseToml + `\n[hosts.far]\nssh = "far"\nurl = "${badDaemon.url}"\ntoken_file = "tok"\nhash_files = ["daemon.toml", "workspace.toml"]\n`);
+      const wsBad = openWorkspace(dir, {});
+      const r4 = deliverFleetMessage(wsBad, "rae", "vesta", "wake fail", { fromHost: "far", waitS: 10 });
+      assert.equal(r4.ok, false);
+      if (!r4.ok) assert.match(r4.error, /vesta is off and did not start: host far daemon failed to start vesta: HTTP 500 daemon boom/);
+    } finally {
+      badDaemon.close();
+    }
+
+    // 5) Local-only / primary agent (no agent.host) continues using localFor(agent.backend).
+    mkdirSync(join(agyHome, "sessions", p1Id), { recursive: true });
+    writeFileSync(join(agyHome, "sessions", p1Id, "state.json"), JSON.stringify({ id: p1Id, name: "vesta", kind: "background", backend: "antigravity", state: "done", status: "idle", pid: process.pid, stamp: null, cwd: join(dir, "assistants") }));
+    writeFileSync(join(dir, "factory.toml"), baseToml.replace('host = "far"\ncwd = "/far/vesta"', `cwd = "${join(dir, "assistants")}"`));
+    const wsLocal = openWorkspace(dir, {});
+    const r5 = deliverFleetMessage(wsLocal, "ada", "vesta", "primary local msg", { waitS: 10 });
+    assert.deepEqual(r5, { ok: true, text: `Delivered to vesta (${p1Id}).` });
+    const p1Inbox = readdirSync(join(agyHome, "sessions", p1Id, "inbox"));
+    assert.equal(p1Inbox.length, 1);
+  } finally {
+    if (prevAgyHome === undefined) delete process.env.SF_AGY_HOME;
+    else process.env.SF_AGY_HOME = prevAgyHome;
+    daemon.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

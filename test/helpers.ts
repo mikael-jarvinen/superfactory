@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -233,3 +234,122 @@ group = "Product"`).replace(`name = "cal"
 role = "builder"`, `name = "cal"
 role = "builder"
 group = "Product"`);
+
+export interface FakeHostDaemonOptions {
+  tokenFile?: string;
+  token?: string;
+  // Override the hash the daemon expects (e.g. to simulate 409 config drift).
+  expectHash?: string;
+  // HTTP status for POST /agents/<name>/start (default 200).
+  startStatus?: number;
+  startError?: string;
+  // Launch id returned by POST /agents/<name>/start (default "started1").
+  startId?: string;
+  // Optional files written on POST /agents/<name>/start (creating parent dirs). Any "{{PID}}"
+  // token in content is replaced with the daemon process's pid; "{{CWD}}" with parsed.cwd.
+  onStartWrite?: { path: string; content: string }[];
+}
+
+export interface FakeHostDaemon {
+  port: number;
+  url: string;
+  token: string;
+  hash: string;
+  requests: () => { method: string; url: string; body: Record<string, unknown> | null }[];
+  close: () => void;
+}
+
+// Spawns a minimal fake host daemon on 127.0.0.1:0 with daemon.toml, workspace.toml, token file,
+// and sha256 config-hash verification. Kills the child if startup fails before returning.
+export async function startFakeHostDaemon(dir: string, opts: FakeHostDaemonOptions = {}): Promise<FakeHostDaemon> {
+  const token = opts.token ?? "t".repeat(40);
+  const tokenFile = opts.tokenFile ?? "tok";
+  writeFileSync(join(dir, tokenFile), token + "\n");
+  writeFileSync(join(dir, "daemon.toml"), "[daemon]\nport = 8787\n");
+  writeFileSync(join(dir, "workspace.toml"), '[human]\nname = "Alex"\n');
+  const hash = [join(dir, "daemon.toml"), join(dir, "workspace.toml")]
+    .reduce((h, p) => h.update(readFileSync(p)), createHash("sha256"))
+    .digest("hex");
+  const logFile = join(dir, `daemon-reqs-${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`);
+  writeFileSync(logFile, "");
+  const srvScript = `
+    import { createServer } from "node:http";
+    import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+    import { dirname } from "node:path";
+    const { TOKEN, HASH, LOG, START_STATUS, START_ERROR, START_ID, ON_START_WRITE } = process.env;
+    const writes = ON_START_WRITE ? JSON.parse(ON_START_WRITE) : [];
+    const sessions = [];
+    createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const parsed = body ? JSON.parse(body) : null;
+        appendFileSync(LOG, JSON.stringify({ method: req.method, url: req.url, body: parsed }) + "\\n");
+        const send = (code, v) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(v)); };
+        if (req.headers.authorization !== "Bearer " + TOKEN) return send(401, { error: "bad token" });
+        if (req.headers["x-factory-hash"] !== HASH) return send(409, { error: "config drift", hash: HASH });
+        if (req.method === "GET" && req.url.startsWith("/agents")) return send(200, { sessions });
+        const m = req.method === "POST" && req.url.match(/^\\/agents\\/([^/]+)\\/(start|deliver)$/);
+        if (m && m[2] === "start") {
+          const code = Number(START_STATUS || 200);
+          if (code !== 200) return send(code, { error: START_ERROR || "start failed" });
+          const id = START_ID || "started1";
+          sessions.push({ id, name: m[1], kind: "background", state: "idle", alive: true, cwd: parsed?.cwd });
+          for (const w of writes) {
+            mkdirSync(dirname(w.path), { recursive: true });
+            const text = w.content
+              .replaceAll("{{PID}}", String(process.pid))
+              .replaceAll("{{CWD}}", String(parsed?.cwd ?? ""));
+            writeFileSync(w.path, text);
+          }
+          return send(200, { id });
+        }
+        if (m && m[2] === "deliver") return send(200, {});
+        send(404, { error: "no such route" });
+      });
+    }).listen(0, "127.0.0.1", function () { console.log(this.address().port); });
+  `;
+  const proc = spawn(process.execPath, ["--input-type=module", "-e", srvScript], {
+    env: {
+      ...process.env,
+      TOKEN: token,
+      HASH: opts.expectHash ?? hash,
+      LOG: logFile,
+      START_STATUS: String(opts.startStatus ?? 200),
+      START_ERROR: opts.startError ?? "",
+      START_ID: opts.startId ?? "started1",
+      ON_START_WRITE: JSON.stringify(opts.onStartWrite ?? []),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let port: number;
+  try {
+    port = await new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("fake daemon startup timed out")), 10_000);
+      const done = (fn: () => void) => {
+        clearTimeout(timer);
+        fn();
+      };
+      proc.stdout.once("data", (d) => done(() => resolve(Number(String(d).trim()))));
+      proc.once("error", (e) => done(() => reject(e)));
+      proc.once("exit", (c) => done(() => reject(new Error(`fake daemon exited ${c}`))));
+    });
+  } catch (e) {
+    proc.kill();
+    throw e;
+  }
+  return {
+    port,
+    url: `http://127.0.0.1:${port}`,
+    token,
+    hash,
+    requests: () =>
+      readFileSync(logFile, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { method: string; url: string; body: Record<string, unknown> | null }),
+    close: () => {
+      proc.kill();
+    },
+  };
+}

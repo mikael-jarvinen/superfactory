@@ -18,7 +18,7 @@ import { hook, senderName } from "../src/hooks/wake.js";
 import { launchSpec } from "../src/launch.js";
 import { currentBoot, processStart, procStat, stampString } from "../src/stacks/process.js";
 import { openWorkspace } from "../src/workspace.js";
-import { factory, TOML, mainReads, tempWorkspace, until } from "./helpers.js";
+import { factory, TOML, mainReads, startFakeHostDaemon, tempWorkspace, until } from "./helpers.js";
 
 // Every test here runs agy as the fake (fake-agy.ts), under a home of its own.
 const root = realpathSync(mkdtempSync(join(tmpdir(), "sf-agy-")));
@@ -774,8 +774,21 @@ backend = "antigravity"
   void ws;
 });
 
-test("a session on a host wakes an Antigravity agent of that host there, and delivers to it there", async () => {
-  const dir = tempWorkspace(TOML.replace("[tracker]", `[roles.assistant]
+test("a session on a host wakes an Antigravity agent of that host through its daemon, and delivers to it locally", async () => {
+  const dir = tempWorkspace(TOML);
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const v1Id = "agy-000000000001";
+  const v1Dir = sessionDir(v1Id);
+  const daemon = await startFakeHostDaemon(dir, {
+    tokenFile: "t",
+    startId: v1Id,
+    onStartWrite: [{
+      path: join(v1Dir, "state.json"),
+      content: JSON.stringify({ id: v1Id, name: "vesta", kind: "background", backend: "antigravity", state: "done", status: "idle", pid: 0, stamp: null, cwd: "{{CWD}}" }).replace('"pid":0', '"pid":{{PID}}'),
+    }],
+  });
+  try {
+    writeFileSync(join(dir, "factory.toml"), TOML.replace("[tracker]", `[roles.assistant]
 cwd = "assistants"
 permission_mode = "auto"
 settings = "readonly"
@@ -787,25 +800,30 @@ backend = "antigravity"
 host = "far"
 cwd = "%CWD%"
 
-[tracker]`).replace("%CWD%", cwdFor("vesta")) + '\n[hosts.far]\nssh = "far"\nurl = "http://127.0.0.1:1"\ntoken_file = "t"\nhash_files = ["daemon.toml", "workspace.toml"]\n');
-  after(() => rmSync(dir, { recursive: true, force: true }));
-  const ws = openWorkspace(dir, {});
-  mkdirSync(join(dir, "assistants"), { recursive: true });
-  // the sender is named by its own transcript, not by where it runs: ada and another session share the lead's cwd
-  const own = join(root, "s1h.jsonl");
-  writeFileSync(own, [JSON.stringify({ type: "agent-name", agentName: "ada", sessionId: "s1h" }), JSON.stringify({ type: "user" })].join("\n") + "\n");
-  const input = JSON.stringify({ hook_event_name: "PreToolUse", session_id: "s1h", transcript_path: own, cwd: join(dir, "lead"), tool_name: "SendMessage", tool_input: { to: "vesta", message: "read notes.md" } });
-  const r = hook(["--wait-seconds", "20", "--from-host", "far"], input, dir);
-  assert.equal(r.code, 0, r.stderr);
-  const out = JSON.parse(r.stdout!).hookSpecificOutput;
-  assert.equal(out.permissionDecision, "deny");
-  assert.match(out.permissionDecisionReason, /^Delivered: vesta runs on antigravity.*after a fresh start/);
-  const s = listSessions().find((x) => x.name === "vesta" && sessionAlive(x))!;
-  await until("the message to be answered", () => transcript(s.id!).some((l) => l.type === "assistant" && l.message.content[0].text === "read ok"));
-  const asked = transcript(s.id!).filter((l) => l.type === "user" && l.message.content[0].type === "text").map((l) => l.message.content[0].text);
-  assert.equal(asked.length, 2);
-  assert.equal(asked[1], "Message from ada:\n\nread notes.md");
-  void ws;
+[tracker]`).replace("%CWD%", cwdFor("vesta")) + `\n[hosts.far]\nssh = "far"\nurl = "${daemon.url}"\ntoken_file = "t"\nhash_files = ["daemon.toml", "workspace.toml"]\n`);
+    mkdirSync(join(dir, "assistants"), { recursive: true });
+    // the sender is named by its own transcript, not by where it runs: ada and another session share the lead's cwd
+    const own = join(root, "s1h.jsonl");
+    writeFileSync(own, [JSON.stringify({ type: "agent-name", agentName: "ada", sessionId: "s1h" }), JSON.stringify({ type: "user" })].join("\n") + "\n");
+    const input = JSON.stringify({ hook_event_name: "PreToolUse", session_id: "s1h", transcript_path: own, cwd: join(dir, "lead"), tool_name: "SendMessage", tool_input: { to: "vesta", message: "read notes.md" } });
+    const r = hook(["--wait-seconds", "20", "--from-host", "far"], input, dir);
+    assert.equal(r.code, 0, r.stderr);
+    const out = JSON.parse(r.stdout!).hookSpecificOutput;
+    assert.equal(out.permissionDecision, "deny");
+    assert.match(out.permissionDecisionReason, /^Delivered: vesta runs on antigravity.*after a fresh start/);
+    const reqs = daemon.requests();
+    assert.equal(reqs.filter((q) => q.method === "POST" && q.url === "/agents/vesta/start").length, 1);
+    assert.equal(reqs.filter((q) => q.method === "GET" && q.url.startsWith("/agents")).length, 0, "same-host listing stays local");
+    assert.equal(reqs.filter((q) => q.method === "POST" && q.url === "/agents/vesta/deliver").length, 0, "same-host deliver stays local");
+    const inboxFiles = readdirSync(join(v1Dir, "inbox"));
+    assert.equal(inboxFiles.length, 1);
+    const msg = JSON.parse(readFileSync(join(v1Dir, "inbox", inboxFiles[0]!), "utf8")) as { text: string; from?: string };
+    assert.equal(msg.text, "Message from ada:\n\nread notes.md");
+    assert.equal(msg.from, "ada");
+  } finally {
+    daemon.close();
+    rmSync(v1Dir, { recursive: true, force: true });
+  }
 });
 
 test("a sender with no transcript naming it is unknown, never a guess", () => {
