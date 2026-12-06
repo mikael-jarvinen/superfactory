@@ -14,6 +14,11 @@ import { capitalize, die } from "./util.js";
 
 export type Phase = "build" | undefined;
 
+export interface LaunchOverrides {
+  model?: string;
+  effort?: string;
+}
+
 // The agent's own cwd, model, effort, permission_mode and autocompact win over its role's. A role's
 // model and effort apply only when the agent uses the same backend the role is configured for.
 export function roleOf(ws: Workspace, agent: Agent): Role {
@@ -106,7 +111,7 @@ const addDirs = (ws: Workspace, agent: Agent) =>
   (agent.addDirs ?? roleOf(ws, agent).addDirs).map((k) => ws.config.repos[k]!.path);
 
 // What a background start of the agent needs, for its backend to turn into arguments.
-export function launchSpec(ws: Workspace, agent: Agent, prompt: string, appendixPath: string | null, phase: Phase): LaunchSpec {
+export function launchSpec(ws: Workspace, agent: Agent, prompt: string, appendixPath: string | null, phase: Phase, overrides?: LaunchOverrides): LaunchSpec {
   const role = roleOf(ws, agent);
   const mcpConfig = agent.mcpConfig ?? role.mcpConfig;
   return {
@@ -118,12 +123,12 @@ export function launchSpec(ws: Workspace, agent: Agent, prompt: string, appendix
     ...(agent.remoteControl ? { remoteControl: agent.name } : {}),
     // A builder's browser is for its build; a designer's is how it renders frames and today's screens.
     ...(mcpConfig && (agent.role !== "builder" || phase === "build") ? { mcpConfig } : {}),
-    model: role.model, effort: role.effort, autocompact: role.autocompact, permissionMode: role.permissionMode,
+    model: overrides?.model ?? role.model, effort: overrides?.effort ?? role.effort, autocompact: role.autocompact, permissionMode: role.permissionMode,
   };
 }
 
-export const launchArgs = (ws: Workspace, agent: Agent, prompt: string, appendixPath: string | null, phase: Phase): string[] =>
-  backendFor(agent).launchArgs(launchSpec(ws, agent, prompt, appendixPath, phase));
+export const launchArgs = (ws: Workspace, agent: Agent, prompt: string, appendixPath: string | null, phase: Phase, overrides?: LaunchOverrides): string[] =>
+  backendFor(agent).launchArgs(launchSpec(ws, agent, prompt, appendixPath, phase, overrides));
 
 // GitHub over https with gh's credential helper, whatever the remote says, set through the
 // environment so the clone's own config is untouched.
@@ -145,20 +150,31 @@ export const gitEnv = (over: GitOver = "https"): Record<string, string> => (over
 export const startLock = (ws: Workspace, name: string) => join(ws.runDir, `start-${name}.lock`);
 const START_LOCK_WAIT_MS = 150_000;
 
-// wait, for a caller with a deadline: how long to wait for the session to be listed live (90 s),
-// the epoch ms of the last listing, and how long the start itself may take.
+export interface LaunchOptions {
+  waitS?: number;
+  pollMs?: number;
+  lastPollAt?: number;
+  startMs?: number;
+  locked?: boolean;
+  overrides?: LaunchOverrides;
+}
+
+// opts: timing/locking options for a caller with a deadline (how long to wait for the session to
+// be listed live (90 s), the epoch ms of the last listing, and how long the start itself may take),
+// plus optional per-launch overrides (model, effort, ...).
 export function launch(ws: Workspace, agent: Agent, cwd: string, prompt: string, appendix: string | null = null, phase: Phase = undefined, t: Transport = transportFor(ws, agent),
-  wait: { waitS?: number; pollMs?: number; lastPollAt?: number; startMs?: number; locked?: boolean } = {}): Session {
-  if (!wait.locked)
-    return withLock(startLock(ws, agent.name), () => launch(ws, agent, cwd, prompt, appendix, phase, t, { ...wait, locked: true }), START_LOCK_WAIT_MS);
+  opts: LaunchOptions = {}): Session {
+  if (!opts.locked)
+    return withLock(startLock(ws, agent.name), () => launch(ws, agent, cwd, prompt, appendix, phase, t, { ...opts, locked: true }), START_LOCK_WAIT_MS);
   const sid = t.start({
     agent, cwd, prompt, appendix, phase, runDir: ws.runDir,
-    args: (appendixPath) => launchArgs(ws, agent, prompt, appendixPath, phase),
+    args: (appendixPath) => launchArgs(ws, agent, prompt, appendixPath, phase, opts.overrides),
     env: { ...process.env, ...GIT_HTTPS_ENV },
-    ...(wait.startMs ? { timeoutMs: wait.startMs } : {}),
+    ...(opts.overrides ? { overrides: opts.overrides } : {}),
+    ...(opts.startMs ? { timeoutMs: opts.startMs } : {}),
   });
-  const waitS = wait.waitS ?? 90;
-  const s = pollForName(t, agent.name, waitS, wait.pollMs, wait.lastPollAt);
+  const waitS = opts.waitS ?? 90;
+  const s = pollForName(t, agent.name, waitS, opts.pollMs, opts.lastPollAt);
   // Started, and then the listing could not be had: the session may well be up, so this is
   // unknown, not a failed start.
   if (s instanceof Unreachable) throw new Unreachable(s.host, s.why, `${agent.name} was started (launch id ${sid}), and then ${s.message}`);
@@ -169,7 +185,7 @@ export function launch(ws: Workspace, agent: Agent, cwd: string, prompt: string,
   }
   // The agent's ended rows go once a start is up (stopped.ts); a caller with a deadline (the hook's
   // wake) has no time for the listing and the removals, and leaves them to the next start.
-  if (wait.lastPollAt === undefined || wait.lastPollAt === Infinity) clearEnded(agent.name, t, s.id);
+  if (opts.lastPollAt === undefined || opts.lastPollAt === Infinity) clearEnded(agent.name, t, s.id);
   return s;
 }
 

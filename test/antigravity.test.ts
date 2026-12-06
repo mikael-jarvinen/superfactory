@@ -8,7 +8,7 @@ import { after, test } from "node:test";
 import { antigravityBackend, listSessions, sessionAlive, startSupervisor, stopSession } from "../src/backends/antigravity.js";
 import { allStates, readState, sessionDir } from "../src/backends/agy-store.js";
 import { agyHookMissing, agyHooksFile } from "../src/backends/agy-guard.js";
-import { mcpServers, modeOf, pickValue, stricterKind, tripped, unsafeSettings } from "../src/backends/agy-supervisor.js";
+import { AutoCompactor, mcpServers, modeOf, parseAutocompact, parseSpec, pickValue, stricterKind, tripped, unsafeSettings } from "../src/backends/agy-supervisor.js";
 import { backendFor } from "../src/backends/index.js";
 import { NAME_HEAD_BYTES } from "../src/agent-name.js";
 import { permissionOutcome, READ_ONLY_KINDS, readOnly } from "../src/backends/read-only.js";
@@ -923,4 +923,98 @@ test("agy's hook, as a launch installs it, refuses before the call, logs it, and
   antigravityBackend.deliver!(row(), "silent-fail");
   await until("the session to fail", () => readState(id)?.state === "failed");
   assert.match(readState(id)!.error!, /\(execute\) is not read-only and ran and failed without asking/);
+});
+
+test("parseAutocompact and AutoCompactor enforce thresholds and guard against compaction loops", () => {
+  assert.equal(parseAutocompact("200k"), 200_000);
+  assert.equal(parseAutocompact("400K"), 400_000);
+  assert.equal(parseAutocompact("600k"), 600_000);
+  assert.equal(parseAutocompact("1M"), 1_000_000);
+  assert.equal(parseAutocompact("1.5m"), 1_500_000);
+  assert.equal(parseAutocompact("250000"), 250_000);
+  for (const bad of [undefined, "", "0", "-10k", "abc", "200g"]) assert.equal(parseAutocompact(bad), null);
+  assert.throws(() => parseSpec(["--id", "agy-0123456789ab", "--name", "x", "--autocompact", "bogus", "--prompt", "hi"], "/tmp"), /--autocompact/);
+
+  // 1) Normal cycle: cross threshold -> compact -> drop below -> grow again -> compact after cooldown & minTurns
+  const ac = new AutoCompactor(200_000, { cooldownMs: 10_000, minTurns: 2 });
+  ac.onUsageUpdate(150_000);
+  assert.deepEqual(ac.onTurnEnd({ isCompact: false, ok: true, now: 1000 }), { trigger: false, reason: "below-threshold", used: 150_000 });
+  ac.onUsageUpdate(210_000);
+  assert.deepEqual(ac.onTurnEnd({ isCompact: false, ok: true, now: 2000 }), { trigger: true, reason: "threshold-crossed", used: 210_000 });
+  // Compact turn itself emits a high usage_update (checkpoint summarizer reads full context): must NEVER loop
+  ac.onUsageUpdate(215_000);
+  assert.deepEqual(ac.onTurnEnd({ isCompact: true, ok: true, now: 3000 }), { trigger: false, reason: "compact-turn", used: 215_000 });
+  // Next real turn drops below threshold -> resets floor
+  ac.onUsageUpdate(40_000);
+  assert.deepEqual(ac.onTurnEnd({ isCompact: false, ok: true, now: 4000 }), { trigger: false, reason: "below-threshold", used: 40_000 });
+  assert.equal(ac.currentThreshold, 200_000);
+  // Crossing again during cooldown is blocked
+  ac.onUsageUpdate(205_000);
+  assert.equal(ac.onTurnEnd({ isCompact: false, ok: true, now: 5000 }).reason, "cooldown");
+  // After cooldown + minTurns satisfied, compacts again
+  ac.onUsageUpdate(210_000);
+  assert.equal(ac.onTurnEnd({ isCompact: false, ok: true, now: 15_000 }).trigger, true);
+
+  // 2) Post-compaction still over threshold: raises effective floor and refuses to thrash
+  const stuck = new AutoCompactor(200_000, { cooldownMs: 0, minTurns: 1, growthFactor: 1.25, minGrowthTokens: 20_000 });
+  stuck.onUsageUpdate(220_000);
+  assert.equal(stuck.onTurnEnd({ isCompact: false, ok: true, now: 1000 }).trigger, true);
+  stuck.onUsageUpdate(225_000);
+  assert.equal(stuck.onTurnEnd({ isCompact: true, ok: true, now: 2000 }).trigger, false);
+  // First post-compact turn still at 220k >= 200k -> raises floor to 275k, does NOT compact
+  stuck.onUsageUpdate(220_000);
+  const after = stuck.onTurnEnd({ isCompact: false, ok: true, now: 3000 });
+  assert.equal(after.trigger, false);
+  assert.equal(after.reason, "post-compact-still-over");
+  assert.equal(stuck.currentThreshold, 275_000);
+  // Next turn at 260k still below raised floor -> no compact
+  stuck.onUsageUpdate(260_000);
+  assert.equal(stuck.onTurnEnd({ isCompact: false, ok: true, now: 4000 }).reason, "below-effective-threshold");
+  // Growing past 275k triggers again
+  stuck.onUsageUpdate(280_000);
+  assert.equal(stuck.onTurnEnd({ isCompact: false, ok: true, now: 5000 }).trigger, true);
+
+  // 3) Consecutive compact failures stop retrying after maxConsecutiveFailures; fallback to result.usage works
+  const failAc = new AutoCompactor(100_000, { cooldownMs: 0, minTurns: 1, maxConsecutiveFailures: 2 });
+  assert.equal(failAc.onTurnEnd({ isCompact: false, ok: true, usage: { inputTokens: 120_000, outputTokens: 500 }, now: 1 }).trigger, true);
+  assert.equal(failAc.onTurnEnd({ isCompact: true, ok: false, now: 2 }).reason, "compact-failed");
+  assert.equal(failAc.onTurnEnd({ isCompact: false, ok: true, usage: { inputTokens: 120_000 }, now: 3 }).trigger, true);
+  assert.equal(failAc.onTurnEnd({ isCompact: true, ok: false, now: 4 }).reason, "compact-failed");
+  assert.equal(failAc.onTurnEnd({ isCompact: false, ok: true, usage: { inputTokens: 130_000 }, now: 5 }).reason, "max-failures");
+});
+
+test("agy-supervisor enforces --autocompact at turn-end without looping or interrupting mid-turn", async () => {
+  await withEnv({ SF_AGY_COMPACT_COOLDOWN_MS: "0" }, async () => {
+    const id = start("compactor", "use 150000", ["--autocompact", "200k"]);
+    const row = () => listSessions().find((s) => s.id === id)!;
+    await until("turn 1 done", () => readState(id)?.state === "done");
+    const sid = readState(id)!.sessionId!;
+    const compacts = () => requests().filter((r) => r.compact && r.sessionId === sid);
+    assert.equal(compacts().length, 0, "below 200k does not compact");
+
+    // Cross threshold -> triggers exactly one /compact at turn-end (even though /compact itself reports high usage)
+    antigravityBackend.deliver!(row(), "use 220000");
+    await until("turn 2 + /compact done", () => transcript(id).filter((l) => l.type === "turn-end").length === 3 && readState(id)?.state === "done");
+    assert.equal(compacts().length, 1, "one /compact triggered when crossing 200k");
+
+    // Next turn still over threshold (220k) -> post-compact loop guard raises floor, does NOT compact again
+    antigravityBackend.deliver!(row(), "use 220000");
+    await until("post-compact high turn done", () => transcript(id).filter((l) => l.type === "turn-end").length === 4 && readState(id)?.state === "done");
+    assert.equal(compacts().length, 1, "no compaction loop when post-compact stays over threshold");
+
+    // Drop below threshold, then grow past 200k again (2 real turns after compact) -> compacts a second time
+    antigravityBackend.deliver!(row(), "use 40000");
+    await until("low turn done", () => transcript(id).filter((l) => l.type === "turn-end").length === 5 && readState(id)?.state === "done");
+    antigravityBackend.deliver!(row(), "use-result 210000");
+    await until("second compact done", () => transcript(id).filter((l) => l.type === "turn-end").length === 7 && readState(id)?.state === "done");
+    assert.equal(compacts().length, 2, "compacts again once context dropped and later crossed threshold");
+  });
+
+  // When agy does not advertise /compact in available_commands_update, supervisor skips cleanly
+  await withEnv({ FAKE_AGY_NO_COMPACT_CMD: "1", SF_AGY_COMPACT_COOLDOWN_MS: "0" }, async () => {
+    const id = start("nocompact", "use 250000", ["--autocompact", "200k"]);
+    await until("turn done", () => readState(id)?.state === "done");
+    const sid = readState(id)!.sessionId!;
+    assert.equal(requests().filter((r) => r.compact && r.sessionId === sid).length, 0, "skipped when /compact is not advertised");
+  });
 });

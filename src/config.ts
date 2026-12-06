@@ -12,6 +12,17 @@ export type RoleName = (typeof ROLES)[number];
 export const BACKENDS = ["claude", "antigravity"] as const;
 export type BackendName = (typeof BACKENDS)[number];
 
+// Parses an Antigravity autocompact threshold like "200k", "400k", "600k", "1M", or "250000" into
+// a positive integer token count, or null if malformed.
+export function parseAutocompact(raw: string | undefined): number | null {
+  if (typeof raw !== "string") return null;
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([km])?\s*$/i.exec(raw);
+  if (!m) return null;
+  const mult = m[2]?.toLowerCase() === "m" ? 1_000_000 : m[2]?.toLowerCase() === "k" ? 1_000 : 1;
+  const n = Math.round(Number(m[1]) * mult);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 export const STATES = [
   "designing", "design-review", "building", "pr-open", "agent-review",
   "fixing", "gate", "your-review", "colleague-review", "done", "blocked",
@@ -439,6 +450,9 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
     const roleBackendV = r.str("backend");
     if (roleBackendV !== undefined && !(BACKENDS as readonly string[]).includes(roleBackendV))
       r.bad("backend", `must be one of ${BACKENDS.join(", ")}, got ${show(roleBackendV)}`);
+    const roleAutocompact = r.str("autocompact");
+    if (roleBackendV === "antigravity" && roleAutocompact !== undefined && parseAutocompact(roleAutocompact) === null)
+      r.bad("autocompact", `must be a positive token count like 200k or 1M, got ${show(roleAutocompact)}`);
     const settings = r.str("settings", true) ?? "";
     roles[role] = {
       name: role,
@@ -446,7 +460,7 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
       cwd,
       model: r.str("model"),
       effort: r.str("effort"),
-      autocompact: r.str("autocompact"),
+      autocompact: roleAutocompact,
       permissionMode: r.str("permission_mode"),
       settings: isSettingsPath(settings) ? (path(r, "settings", settings) ?? "") : settings,
       extraHooks: r.strs("extra_hooks") ?? [],
@@ -582,6 +596,15 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
     for (const k of addDirs ?? (role ? roles[role]?.addDirs : undefined) ?? [])
       if (repos[k]?.host && repos[k]!.host !== host)
         r.bad(addDirs ? "add_dirs" : "role", `repo ${k} lives on host ${repos[k]!.host}, and ${name} runs ${host ? `on host ${host}` : "on this machine"}, so it cannot be an --add-dir${addDirs ? "" : ` (from roles.${role}.add_dirs)`}`);
+    const agentAutocompact = r.str("autocompact");
+    if (backend === "antigravity") {
+      if (agentAutocompact !== undefined) {
+        if (parseAutocompact(agentAutocompact) === null)
+          r.bad("autocompact", `must be a positive token count like 200k or 1M, got ${show(agentAutocompact)}`);
+      } else if (known && roles[role]?.autocompact !== undefined && roles[role]?.backend !== "antigravity" && parseAutocompact(roles[role]!.autocompact) === null) {
+        r.bad("autocompact", `roles.${role}.autocompact must be a positive token count like 200k or 1M for Antigravity, got ${show(roles[role]!.autocompact)}`);
+      }
+    }
     agents.push({
       name,
       role,
@@ -595,7 +618,7 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
       model: r.str("model"),
       effort: r.str("effort"),
       permissionMode: r.str("permission_mode"),
-      autocompact: r.str("autocompact"),
+      autocompact: agentAutocompact,
       mcpConfig: path(r, "mcp_config", r.str("mcp_config")),
       host,
       group: group?.trim() || undefined,

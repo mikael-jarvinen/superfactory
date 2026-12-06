@@ -40,6 +40,11 @@ test("a call is priced by its model and token type, an hour's cache write apart 
   assert.equal(c("claude-sonnet-5-5", { output: 1e6 }), 10);
   assert.equal(c("claude-fable-5-2", { output: 1e6 }), 40);
   assert.equal(c("claude-fable-5-1", { output: 1e6 }), 50);
+  assert.equal(c("gemini-4-neon", { input: 1e6, output: 1e6, cache_read: 1e6 }), 1 + 5 + 0.1);
+  assert.equal(c("gemini-4-hydrogen", { input: 1e6, output: 1e6, cache_read: 1e6 }), 0.5 + 2.5 + 0.025);
+  assert.equal(c("gemini-4-hydrogen-medium", { input: 1e6, output: 1e6, cache_read: 1e6 }), 0.5 + 2.5 + 0.025);
+  assert.equal(c("gemini-4-hydrogen-tiered-xhigh", { output: 1e6 }), 2.5);
+  assert.equal(c("gemini-3.5-flash-lite", { input: 1e6, output: 1e6, cache_read: 1e6 }), 0.1 + 0.833 + 0.01);
   assert.equal(c("something-new", { output: 1e6 }), 20, "an unknown model is priced as Opus");
   assert.equal(c("<synthetic>", {}), 0);
 });

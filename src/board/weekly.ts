@@ -32,6 +32,12 @@ export const WEEKLY_SINCE = 30 * 86_400_000;
 // API prices in dollars per million tokens: input, output, cache read, cache write kept 5 minutes,
 // cache write kept an hour. A model not listed is priced as the first; a call with no model
 // (the refusals' "<synthetic>") has no tokens.
+// Gemini 4 weights are anchored to gemini-4-neon at [1, 5, 0.1, 0, 0] (1/3 of its $3/$15/$0.30
+// per 1M API prices, keeping continuity with existing Neon history):
+// - gemini-4-hydrogen: API $1.50 in / $7.50 out / $0.075 cache read -> 0.5x Neon in/out, 0.25x
+//   Neon cache read (5% of Hydrogen input) -> [0.5, 2.5, 0.025, 0, 0].
+// - gemini-3.5-flash-lite (invoke_subagent flash_lite tier): API $0.30 in / $2.50 out / $0.03
+//   cache read -> 0.1x Neon in/cache, 1/6 Neon out -> [0.1, 0.833, 0.01, 0, 0].
 const PRICES: [RegExp, number[]][] = [
   [/opus/, [4, 20, 0.2, 5, 8]],
   [/sonnet/, [2, 10, 0.1, 2.5, 4]],
@@ -39,9 +45,11 @@ const PRICES: [RegExp, number[]][] = [
   [/fable-5-1/, [10, 50, 0.25, 12.5, 20]],
   [/fable/, [8, 40, 0.2, 10, 16]],
   [/gemini-4-neon/, [1, 5, 0.1, 0, 0]],
+  [/gemini-4-hydrogen/, [0.5, 2.5, 0.025, 0, 0]],
   [/gemini-4-carbon/, [0.5, 2.5, 0.05, 0, 0]],
   [/gemini-4-argon/, [0.25, 1.25, 0.025, 0, 0]],
   [/gemini-3\.8-flash/, [0.1, 0.4, 0.01, 0, 0]],
+  [/gemini-3\.5-flash-lite/, [0.1, 0.833, 0.01, 0, 0]],
   [/gemini/, [1, 5, 0.1, 0, 0]],
 ];
 

@@ -8,10 +8,13 @@ import { AcpError, AcpPeer, PROTOCOL_VERSION } from "./acp.js";
 import { agyBin, agySettingsFile, type AgyState, enqueue, FIRST_PROMPT, inbox, inboxDir, scopeUnit, sessionCgroup, sessionDir, transcriptFile, validId, writeJson } from "./agy-store.js";
 import { agyHookMissing, BUILTIN_MCP_ENV, claudeCall, HOOK_LOG_ENV, hookDecisions, INTERNAL_TOOLS, loadRules, MCP_ENV, PROJECT_ENV, type Rules, ruling, RULES_ENV } from "./agy-guard.js";
 import { permissionOutcome, readOnly } from "./read-only.js";
+import { parseAutocompact } from "../config.js";
 import { EVENT_WORDS, idleText, wordsForTool, writeStatus } from "../hooks/status.js";
 import { idleWorkFor } from "../idle.js";
 import { cgroupProcs, killAllAsync, killTreeAsync, ownCgroup, processStart, stampString } from "../stacks/process.js";
 import { openWorkspace, type Workspace } from "../workspace.js";
+
+export { parseAutocompact };
 
 const CLI = fileURLToPath(new URL("../cli.js", import.meta.url));
 
@@ -26,11 +29,130 @@ export interface SupervisorSpec {
   addDirs: string[];
   model?: string;
   effort?: string;
+  autocompact?: string;
   appendix?: string;
   mcpConfig?: string;
   load?: string;
   // the agent's rendered settings, whose rules agy's calls are held to; without it only read-only calls pass
   settings?: string;
+}
+
+// Fallback context token estimate from ACP's session/prompt usage object when no usage_update arrived.
+export function usageTokensFromTurn(usage: unknown): number | null {
+  if (!usage || typeof usage !== "object") return null;
+  const u = usage as Record<string, unknown>;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+  const parts =
+    num(u.inputTokens ?? u.input_tokens) +
+    num(u.cachedReadTokens ?? u.cache_read_input_tokens) +
+    num(u.cachedWriteTokens ?? u.cache_creation_input_tokens) +
+    num(u.outputTokens ?? u.output_tokens);
+  if (parts > 0) return parts;
+  const total = num(u.totalTokens ?? u.total_tokens);
+  return total > 0 ? total : null;
+}
+
+export interface AutoCompactorOptions {
+  minTurns?: number;
+  cooldownMs?: number;
+  growthFactor?: number;
+  minGrowthTokens?: number;
+  maxConsecutiveFailures?: number;
+}
+
+// Decides at turn-end whether to trigger `/compact` when context usage crosses `threshold`.
+// Guards against infinite compaction loops: never compacts a compaction turn itself, tracks the
+// first post-compaction turn's actual context size (raising the effective floor if compaction did
+// not bring context below threshold), enforces a turn + time cooldown, and backs off on failures.
+export class AutoCompactor {
+  private readonly minTurns: number;
+  private readonly cooldownMs: number;
+  private readonly growthFactor: number;
+  private readonly minGrowthTokens: number;
+  private readonly maxConsecutiveFailures: number;
+  private effectiveThreshold: number;
+  private lastUsed: number | null = null;
+  private sawUsageUpdate = false;
+  private lastCompactAt: number | null = null;
+  private turnsSinceCompact = 0;
+  private awaitingPostCompact = false;
+  private consecutiveFailures = 0;
+
+  constructor(readonly threshold: number, opts: AutoCompactorOptions = {}) {
+    this.minTurns = opts.minTurns ?? 2;
+    this.cooldownMs = opts.cooldownMs ?? 60_000;
+    this.growthFactor = opts.growthFactor ?? 1.25;
+    this.minGrowthTokens = opts.minGrowthTokens ?? 20_000;
+    this.maxConsecutiveFailures = opts.maxConsecutiveFailures ?? 3;
+    this.effectiveThreshold = threshold;
+  }
+
+  get currentThreshold(): number {
+    return this.effectiveThreshold;
+  }
+
+  onUsageUpdate(used: unknown): void {
+    if (typeof used === "number" && Number.isFinite(used) && used >= 0) {
+      this.lastUsed = used;
+      this.sawUsageUpdate = true;
+    }
+  }
+
+  onTurnEnd(opts: { isCompact: boolean; ok: boolean; usage?: unknown; now?: number }): { trigger: boolean; reason: string; used: number | null } {
+    const now = opts.now ?? Date.now();
+    const used = this.sawUsageUpdate ? this.lastUsed : usageTokensFromTurn(opts.usage);
+    this.sawUsageUpdate = false;
+
+    if (opts.isCompact) {
+      this.lastCompactAt = now;
+      this.turnsSinceCompact = 0;
+      if (opts.ok) {
+        this.consecutiveFailures = 0;
+        this.awaitingPostCompact = true;
+        return { trigger: false, reason: "compact-turn", used };
+      }
+      this.consecutiveFailures++;
+      this.awaitingPostCompact = false;
+      return { trigger: false, reason: "compact-failed", used };
+    }
+
+    if (this.lastCompactAt !== null) this.turnsSinceCompact++;
+    if (used === null) return { trigger: false, reason: "no-usage", used: null };
+
+    if (this.awaitingPostCompact) {
+      this.awaitingPostCompact = false;
+      if (used < this.threshold) {
+        this.effectiveThreshold = this.threshold;
+        this.consecutiveFailures = 0;
+        return { trigger: false, reason: "below-threshold", used };
+      }
+      // Compaction did not bring context below threshold: raise the floor until meaningful growth
+      // occurs so the session does not thrash-compact on every turn.
+      this.effectiveThreshold = Math.max(
+        this.threshold,
+        Math.ceil(used * this.growthFactor),
+        used + this.minGrowthTokens,
+      );
+      return { trigger: false, reason: "post-compact-still-over", used };
+    }
+
+    if (used < this.threshold) {
+      this.effectiveThreshold = this.threshold;
+      this.consecutiveFailures = 0;
+      return { trigger: false, reason: "below-threshold", used };
+    }
+    if (this.consecutiveFailures >= this.maxConsecutiveFailures) {
+      return { trigger: false, reason: "max-failures", used };
+    }
+    if (used < this.effectiveThreshold) {
+      return { trigger: false, reason: "below-effective-threshold", used };
+    }
+    if (this.lastCompactAt !== null) {
+      if (now - this.lastCompactAt < this.cooldownMs) return { trigger: false, reason: "cooldown", used };
+      if (this.turnsSinceCompact < this.minTurns) return { trigger: false, reason: "min-turns", used };
+    }
+    return { trigger: true, reason: "threshold-crossed", used };
+  }
 }
 
 export function parseSpec(argv: string[], cwd: string): SupervisorSpec {
@@ -39,7 +161,8 @@ export function parseSpec(argv: string[], cwd: string): SupervisorSpec {
     options: {
       id: { type: "string" }, name: { type: "string" }, role: { type: "string" }, workspace: { type: "string" }, "from-host": { type: "string" },
       prompt: { type: "string" }, "add-dir": { type: "string", multiple: true },
-      model: { type: "string" }, effort: { type: "string" }, appendix: { type: "string" }, "mcp-config": { type: "string" }, load: { type: "string" },
+      model: { type: "string" }, effort: { type: "string" }, autocompact: { type: "string" },
+      appendix: { type: "string" }, "mcp-config": { type: "string" }, load: { type: "string" },
       settings: { type: "string" },
     },
     strict: true,
@@ -47,11 +170,14 @@ export function parseSpec(argv: string[], cwd: string): SupervisorSpec {
   if (!validId(v.id)) throw new Error(`--id must be agy- and 12 hex digits, got ${String(v.id)}`);
   if (!v.name) throw new Error("--name is required");
   if (v.prompt === undefined) throw new Error("--prompt is required");
+  if (v.autocompact !== undefined && parseAutocompact(v.autocompact) === null)
+    throw new Error(`--autocompact must be a positive token count like 200k or 1M, got ${JSON.stringify(v.autocompact)}`);
   return {
     id: v.id, name: v.name, cwd, prompt: v.prompt, addDirs: v["add-dir"] ?? [],
     ...(v.role ? { role: v.role } : {}), ...(v.workspace ? { workspace: v.workspace } : {}),
     ...(v["from-host"] ? { fromHost: v["from-host"] } : {}),
     ...(v.model ? { model: v.model } : {}), ...(v.effort ? { effort: v.effort } : {}),
+    ...(v.autocompact ? { autocompact: v.autocompact } : {}),
     ...(v.appendix ? { appendix: v.appendix } : {}), ...(v["mcp-config"] ? { mcpConfig: v["mcp-config"] } : {}),
     ...(v.load ? { load: v.load } : {}), ...(v.settings ? { settings: v.settings } : {}),
   };
@@ -253,7 +379,7 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
   const queue: { text: string; from: string }[] = [];
   function undelivered(): { undelivered?: string[] } {
     try {
-      for (const m of queue.splice(0)) enqueue(spec.id, m.text, m.from);
+      for (const m of queue.splice(0)) if (m.from !== "autocompact") enqueue(spec.id, m.text, m.from);
       const left = inbox(spec.id).map((m) => m.file);
       if (!left.length) return {};
       log(`${left.length} message(s) not delivered, left in the inbox: ${left.join(", ")}`);
@@ -395,11 +521,27 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     holding = holding.then(setDefault).catch((e) => fail(`agy moved the session to mode ${String(m.current)}, and it could not be set back to ${HELD_MODE}: ${(e as Error).message}`));
   };
 
+  const compactThreshold = parseAutocompact(spec.autocompact);
+  const cooldownEnv = process.env.SF_AGY_COMPACT_COOLDOWN_MS !== undefined ? Number(process.env.SF_AGY_COMPACT_COOLDOWN_MS) : NaN;
+  const compactor = compactThreshold !== null
+    ? new AutoCompactor(compactThreshold, Number.isFinite(cooldownEnv) && cooldownEnv >= 0 ? { cooldownMs: cooldownEnv } : {})
+    : null;
+  let compactAvailable: boolean | null = null;
+  let compactUnavailableLogged = false;
+
   peer.on("session/update", (p: any) => {
     const u = p?.update ?? {};
     switch (u.sessionUpdate) {
       case "agent_message_chunk":
         if (u.content?.type === "text") said += u.content.text;
+        break;
+      case "usage_update":
+        compactor?.onUsageUpdate(u.used);
+        break;
+      case "available_commands_update":
+        if (Array.isArray(u.availableCommands)) {
+          compactAvailable = u.availableCommands.some((c: any) => c?.name === "compact");
+        }
         break;
       case "tool_call": {
         flushSaid();
@@ -478,14 +620,19 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
       return;
     }
     const { text } = next;
-    if (next.from !== "idle-work") idleNudged = false;
+    const isCompact = next.from === "autocompact";
+    if (next.from !== "idle-work" && !isCompact) idleNudged = false;
     save({ state: "working", status: "busy" });
     setStatus("UserPromptSubmit");
     line({ type: "user", message: { role: "user", content: [{ type: "text", text }] } });
     if (next.file) rmSync(next.file, { force: true });
+    let turnOk = false;
+    let turnUsage: unknown;
     try {
       const r = await peer.request<{ stopReason?: string; usage?: unknown }>("session/prompt", { sessionId: st.sessionId, prompt: [{ type: "text", text }] });
       flushSaid();
+      turnOk = r?.stopReason !== "error";
+      turnUsage = r?.usage;
       line({ type: "turn-end", stopReason: r?.stopReason ?? null, model: st.model, ...(r?.usage ? { usage: r.usage } : {}) });
     } catch (e) {
       flushSaid();
@@ -495,8 +642,30 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     }
     busy = false;
     if (ended) return;
-    save({ state: "done", status: "idle" });
-    setStatus("Stop");
+    let compactQueued = false;
+    if (!stopping && compactor) {
+      const decision = compactor.onTurnEnd({ isCompact, ok: turnOk, usage: turnUsage });
+      if (decision.trigger) {
+        if (compactAvailable === false) {
+          if (!compactUnavailableLogged) {
+            compactUnavailableLogged = true;
+            log(`autocompact: context ${decision.used} >= ${compactor.currentThreshold}, but agy does not advertise /compact; skipping`);
+          }
+        } else {
+          log(`autocompact: context ${decision.used} >= ${compactor.currentThreshold}, queuing /compact`);
+          queue.unshift({ text: "/compact", from: "autocompact" });
+          compactQueued = true;
+        }
+      } else if (decision.reason === "post-compact-still-over") {
+        log(`autocompact: post-compaction context ${decision.used} still >= ${compactor.threshold}; raising next floor to ${compactor.currentThreshold}`);
+      } else if (decision.reason === "compact-failed") {
+        log("autocompact: /compact turn failed; backing off");
+      }
+    }
+    if (!compactQueued) {
+      save({ state: "done", status: "idle" });
+      setStatus("Stop");
+    }
     if (spec.role === "lead" && ws && !idleNudged && !queue.length && !inbox(spec.id).length) {
       let work: string[] = [];
       try { work = idleWorkFor(ws); } catch {}
