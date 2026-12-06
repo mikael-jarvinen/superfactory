@@ -202,11 +202,30 @@ async function prompt(p: any): Promise<unknown> {
     const toolCallId = `call-${++calls}`;
     update(sid, { sessionUpdate: "tool_call", toolCallId, title: "false", kind: "execute", status: "in_progress", name: "run_command", rawInput: { CommandLine: "false" } });
     update(sid, { sessionUpdate: "tool_call_update", toolCallId, status: "failed", rawOutput: { output: "" } });
+  } else if (last === "/compact") {
+    record({ compact: true, sessionId: sid });
+    if (process.env.FAKE_AGY_COMPACT_FAIL === "1") throw new Error("compact failed");
+    const used = lastUsed + 500;
+    update(sid, { sessionUpdate: "usage_update", used, size: 1048576 });
+    return { stopReason: "end_turn", usage: { inputTokens: lastUsed, outputTokens: 500, cachedReadTokens: 0, cachedWriteTokens: 0 } };
+  } else if (last.startsWith("use ")) {
+    const used = Number(last.slice(4));
+    lastUsed = used;
+    update(sid, { sessionUpdate: "usage_update", used, size: 1048576 });
+    say(sid, `used: ${used}`);
+    return { stopReason: "end_turn", usage: { inputTokens: used, outputTokens: 10, cachedReadTokens: 0, cachedWriteTokens: 0 } };
+  } else if (last.startsWith("use-result ")) {
+    const used = Number(last.slice(11));
+    lastUsed = used;
+    say(sid, `used-result: ${used}`);
+    return { stopReason: "end_turn", usage: { inputTokens: used, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 } };
   }
   else if (last === "slow") await new Promise((r) => setTimeout(r, 1500));
   else say(sid, `echo: ${last}`);
   return { stopReason: "end_turn" };
 }
+
+let lastUsed = 0;
 
 const legacy = process.env.FAKE_AGY_LEGACY_MODES === "1";
 const stuck = process.env.FAKE_AGY_MODE_STUCK === "1";
@@ -237,6 +256,10 @@ async function handle(m: any): Promise<unknown> {
     case "session/resume":
     case "session/load":
       if (!authed) throw Object.assign(new Error("Authentication required"), { code: -32000 });
+      if (process.env.FAKE_AGY_NO_COMPACT_CMD === "1") {
+        const sid = m.method === "session/new" ? `sess-${process.pid}` : m.params?.sessionId;
+        setImmediate(() => update(sid, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "plan", description: "Plan" }] }));
+      }
       return { ...(m.method === "session/new" ? { sessionId: `sess-${process.pid}` } : {}), configOptions: config(), ...modes() };
     case "session/set_config_option":
       if (m.params?.configId === "mode") setMode(m.params.value);

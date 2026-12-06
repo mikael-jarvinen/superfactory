@@ -658,3 +658,134 @@ test("ssh: what a login shell prints first is skipped, a reply that is not the s
   }
   assert.throws(() => parseReply('\n--sf-transcripts--\n{"listing"'), /not JSON .*: "\{\\"listing\\""/);
 });
+
+test("Antigravity brain subagent transcripts are included and deduped against parent sessions (local and remote)", async () => {
+  const emptyClaude = tempDir("sf-agy-empty-claude-");
+  const agyHome = tempDir("sf-agy-analytics-");
+  const agyBrain = tempDir("sf-agy-brain-");
+  const prevClaude = process.env.CLAUDE_CONFIG_DIR;
+  const prevHome = process.env.SF_AGY_HOME;
+  const prevBrain = process.env.SF_AGY_BRAIN;
+  process.env.CLAUDE_CONFIG_DIR = emptyClaude;
+  process.env.SF_AGY_HOME = agyHome;
+  process.env.SF_AGY_BRAIN = agyBrain;
+  after(() => {
+    if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prevClaude;
+    if (prevHome === undefined) delete process.env.SF_AGY_HOME; else process.env.SF_AGY_HOME = prevHome;
+    if (prevBrain === undefined) delete process.env.SF_AGY_BRAIN; else process.env.SF_AGY_BRAIN = prevBrain;
+  });
+
+  const dir = tempWorkspace(GROUPED.replace('name = "otto"\nrole = "assistant"\n', 'name = "otto"\nrole = "assistant"\nbackend = "antigravity"\n'));
+  const ws = openWorkspace(dir);
+  ev(ws, "2026-11-02T10:00:00Z", "LOCAL-agy", null, "building", "otto");
+  ev(ws, "2026-11-02T14:00:00Z", "LOCAL-agy", "building", "done", "otto");
+  rec(ws, "LOCAL-agy", "done", "otto", "2026-11-02T14:00:00+00:00");
+
+  const parentId = "11111111-1111-4111-8111-111111111111";
+  const childByToolId = "22222222-2222-4222-8222-222222222222";
+  const childByBrainId = "33333333-3333-4333-8333-333333333333";
+  const grandChildId = "44444444-4444-4444-8444-444444444444";
+  const standaloneId = "55555555-5555-4555-8555-555555555555";
+
+  const ottoDir = join(agyHome, "projects", join(dir, "assistants").replace(/[^A-Za-z0-9]/g, "-"));
+  mkdirSync(ottoDir, { recursive: true });
+  writeFileSync(join(ottoDir, `${parentId}.jsonl`), [
+    JSON.stringify({ type: "agent-name", agentName: "otto", sessionId: parentId }),
+    JSON.stringify({ type: "assistant", message: { id: `${parentId}:1`, role: "assistant", model: "gemini-4-neon", content: [{ type: "tool_use", id: `${childByToolId}:call_1`, name: "read_file", kind: "read", input: {} }] }, timestamp: "2026-11-02T11:00:00Z" }),
+    JSON.stringify({ type: "turn-end", stopReason: "end_turn", model: "gemini-4-neon", usage: { inputTokens: 1000, outputTokens: 100, cachedReadTokens: 500, cachedWriteTokens: 0 }, timestamp: "2026-11-02T11:05:00Z" }),
+  ].join("\n") + "\n");
+
+  const writeBrain = (cid: string, lines: Record<string, unknown>[]) => {
+    const d = join(agyBrain, cid, ".system_generated", "logs");
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, "transcript.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  };
+
+  // Parent's own brain copy (MUST be deduped against projects/ so parent tokens are not doubled!),
+  // and links to childByBrainId (a subagent that made 0 tool calls)
+  writeBrain(parentId, [
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-02T11:05:00Z", model: "gemini-4-neon-high", input_tokens: 1000, output_tokens: 100, cache_read_tokens: 500 },
+    { step_index: 2, type: "GENERIC", created_at: "2026-11-02T11:06:00Z", content: `Created the following subagent:\n{\n  "conversationId":  "${childByBrainId}"\n}` },
+  ]);
+  // Child discovered via :call_ prefix, including a CHECKPOINT step that inherits its model
+  writeBrain(childByToolId, [
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-02T11:10:00Z", model: "gemini-4-hydrogen-tiered-high", input_tokens: 200, output_tokens: 25, cache_read_tokens: 50 },
+    { step_index: 2, type: "CHECKPOINT", created_at: "2026-11-02T11:12:00Z", input_tokens: 30, output_tokens: 5, cache_read_tokens: 10 },
+  ]);
+  // Child discovered via parent brain's "Created the following subagent", which spawns a grandchild
+  writeBrain(childByBrainId, [
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-02T11:15:00Z", model: "gemini-3.5-flash-lite", input_tokens: 40, output_tokens: 10, cache_read_tokens: 0 },
+    { step_index: 2, type: "GENERIC", created_at: "2026-11-02T11:16:00Z", content: `Created the following subagent:\n{\n  "conversationId": "${grandChildId}"\n}` },
+  ]);
+  writeBrain(grandChildId, [
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-02T11:20:00Z", model: "gemini-4-hydrogen-medium", input_tokens: 60, output_tokens: 15, cache_read_tokens: 20 },
+  ]);
+  // Standalone brain-only session (not linked to any workspace session -> counted in account(), not in otto's item)
+  writeBrain(standaloneId, [
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-02T12:00:00Z", model: "gemini-4-hydrogen-medium", input_tokens: 700, output_tokens: 70, cache_read_tokens: 0 },
+  ]);
+
+  const usage = new TranscriptUsage();
+  const r = report(ws, usage, NOW);
+  const b = r.items.find((i) => i.ticket === "LOCAL-agy")!.states["building"]!.tokens;
+  // Parent (1000/100/500) + childByTool (230/30/60) + childByBrain (40/10/0) + grandChild (60/15/20) = 1330/155/580
+  // Parent brain copy (1000/100/500) is NOT double-counted; standalone (700/70) is not otto's.
+  assert.deepEqual(b, { input: 1330, output: 155, cache_read: 580, cache_write: 0 });
+
+  // account(since) includes parent + all 3 subagents + standalone, with zero double-counting of parent or subagents
+  const acc = usage.account(Date.parse("2026-11-01T00:00:00Z"));
+  const sumOut = acc.flatMap((x) => x.calls).reduce((s, c) => s + c.tokens.output, 0);
+  assert.equal(sumOut, 155 + 70);
+  const checkpointCall = acc.flatMap((x) => x.calls).find((c) => c.id === `brain:${childByToolId}:2`);
+  assert.equal(checkpointCall?.model, "gemini-4-hydrogen-tiered-high", "checkpoint step inherits session model");
+
+  // Remote host via python3 PROBE: same discovery, attribution, and dedup over ssh runner
+  const farClaude = tempDir("sf-far-claude-");
+  const farAgy = tempDir("sf-far-agy-");
+  const farBrain = tempDir("sf-far-brain-");
+  const farCwd = "/far/rae";
+  const farProj = join(farAgy, "projects", farCwd.replace(/[^A-Za-z0-9]/g, "-"));
+  mkdirSync(farProj, { recursive: true });
+  writeFileSync(join(farProj, `${parentId}.jsonl`), [
+    JSON.stringify({ type: "agent-name", agentName: "rae", sessionId: parentId }),
+    JSON.stringify({ type: "assistant", message: { id: `${parentId}:1`, role: "assistant", model: "gemini-4-neon", content: [{ type: "tool_use", id: `${childByToolId}:call_9`, name: "read_file", kind: "read", input: {} }] }, timestamp: "2026-11-02T11:00:00Z" }),
+    JSON.stringify({ type: "turn-end", stopReason: "end_turn", model: "gemini-4-neon", usage: { inputTokens: 500, outputTokens: 50, cachedReadTokens: 0, cachedWriteTokens: 0 }, timestamp: "2026-11-02T11:05:00Z" }),
+  ].join("\n") + "\n");
+  const writeFarBrain = (cid: string, lines: Record<string, unknown>[]) => {
+    const d = join(farBrain, cid, ".system_generated", "logs");
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, "transcript.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  };
+  writeFarBrain(parentId, [
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-02T11:05:00Z", model: "gemini-4-neon-high", input_tokens: 500, output_tokens: 50, cache_read_tokens: 0 },
+    { step_index: 2, type: "GENERIC", created_at: "2026-11-02T11:06:00Z", content: `Created the following subagent:\n{\n  "conversationId": "${childByBrainId}"\n}` },
+  ]);
+  writeFarBrain(childByToolId, [
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-02T11:10:00Z", model: "gemini-4-hydrogen-medium", input_tokens: 100, output_tokens: 12, cache_read_tokens: 0 },
+  ]);
+  writeFarBrain(childByBrainId, [
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-02T11:15:00Z", model: "gemini-4-hydrogen-medium", input_tokens: 80, output_tokens: 8, cache_read_tokens: 0 },
+  ]);
+  writeFarBrain(standaloneId, [
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-02T12:00:00Z", model: "gemini-4-hydrogen-medium", input_tokens: 300, output_tokens: 30, cache_read_tokens: 0 },
+  ]);
+
+  const farRunner: Runner = (script) =>
+    new Promise((resolve, reject) => {
+      const p = spawn("python3", ["-"], { env: { ...process.env, CLAUDE_CONFIG_DIR: farClaude, SF_AGY_HOME: farAgy, SF_AGY_BRAIN: farBrain } });
+      let out = "";
+      let err = "";
+      p.stdout.on("data", (ch: Buffer) => (out += ch.toString("utf8")));
+      p.stderr.on("data", (ch: Buffer) => (err += ch.toString("utf8")));
+      p.on("close", (code) => (code === 0 ? resolve(out) : reject(new Error(`python3 exited ${code}: ${err}`))));
+      p.stdin.end(script);
+    });
+  const remoteUsage = new TranscriptUsage();
+  await remoteUsage.refresh("far", [farCwd], Date.parse("2026-11-01T00:00:00Z"), farRunner, Date.parse("2026-11-01T00:00:00Z"));
+  const raeReads = remoteUsage.readOn("far", farCwd);
+  assert.equal(raeReads.length, 3, "parent + 2 linked brain subagents");
+  assert.equal(raeReads.every((x) => x.agent === "rae"), true);
+  assert.equal(raeReads.flatMap((x) => x.calls).reduce((s, c) => s + c.tokens.output, 0), 50 + 12 + 8, "parent brain copy not double-counted");
+  const farAll = remoteUsage.readOn("far", "*");
+  assert.equal(farAll.flatMap((x) => x.calls).reduce((s, c) => s + c.tokens.output, 0), 50 + 12 + 8 + 30, "account includes standalone remote brain transcript, deduped");
+});

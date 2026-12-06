@@ -14,7 +14,7 @@ import { Unreachable } from "./remote.js";
 import { agentSessions, transportFor, transports } from "./transport.js";
 import { backendFor } from "./backends/index.js";
 import type { Agent } from "./config.js";
-import { assistantPrompt, buildAppendix, buildingPrompt, designerPrompt, findingsAt, fixingPrompt, handoffPath, launch, leadPrompt, reviewerPrompt, roleAppendix, roleOf } from "./launch.js";
+import { assistantPrompt, buildAppendix, buildingPrompt, designerPrompt, findingsAt, fixingPrompt, handoffPath, launch, type LaunchOverrides, leadPrompt, reviewerPrompt, roleAppendix, roleOf } from "./launch.js";
 import { bringUpLead } from "./lead-up.js";
 import { startedLine, wake } from "./wake.js";
 import { hook as appendixHook } from "./hooks/appendix.js";
@@ -70,7 +70,7 @@ usage: factory [--workspace <dir>] <command> [options]
   restart-lead                    stop the lead, then up: a fresh session
   status [--all]                  sessions joined with the state store
   sessions [--all] [--fleet]      raw \`claude agents --json\`, or one line per fleet member
-  dispatch <agent> <KEY> [--repo <repo>] [--prompt-file <f>] [--title T] [--force] [--findings-checked]
+  dispatch <agent> <KEY> [--repo <repo>] [--prompt-file <f>] [--title T] [--model <m>] [--effort <e>] [--force] [--findings-checked]
                                   fresh building session for one item in a per-item worktree.
                                   Dispatch from the backlog, off the board, building, pr-open or fixing; anywhere else needs
                                   --force. Every redo and fix round is a fresh session: a live
@@ -99,7 +99,7 @@ usage: factory [--workspace <dir>] <command> [options]
                                   stop a teammate; refuses on uncommitted or unpushed work. Keeps
                                   its session listed, stopped, for wake, and the worktree unless
                                   --remove-worktree.
-  review [--name <r>] [--prompt-file <f>] [--force]
+  review [--name <r>] [--prompt-file <f>] [--model <m>] [--effort <e>] [--force]
                                   a fresh reviewer for one review: the first free one
   assistant [name] [--prompt-file <f>] [--force]
                                   start a lead assistant (vega or cruz; first free if unnamed) to
@@ -253,6 +253,14 @@ function args(cmd: string, argv: string[], options: Options, positionals: [min: 
 }
 
 const str = (v: string | boolean | undefined) => (typeof v === "string" ? v : undefined);
+
+function launchOverrides(v: Record<string, string | boolean | undefined>): LaunchOverrides {
+  const model = str(v.model);
+  const effort = str(v.effort);
+  if (model !== undefined && !model.trim()) throw new UsageError("--model must be a non-empty string");
+  if (effort !== undefined && !effort.trim()) throw new UsageError("--effort must be a non-empty string");
+  return { ...(model ? { model: model.trim() } : {}), ...(effort ? { effort: effort.trim() } : {}) };
+}
 
 function cmdStatus(ws: Workspace, argv: string[]) {
   const { v } = args("status", argv, { all: { type: "boolean" } }, [0, 0]);
@@ -425,17 +433,18 @@ const unreachable = (u: Unreachable, rec: Rec) =>
   `${rec.agent}'s host ${u.host} cannot be reached (${u.why}) to see whether its session is in ${rec.ticket}'s worktree`;
 
 function cmdDispatch(ws: Workspace, argv: string[]) {
-  const { v, p } = args("dispatch", argv, { repo: { type: "string" }, "prompt-file": { type: "string" }, title: { type: "string" }, force: { type: "boolean" }, "findings-checked": { type: "boolean" } }, [2, 2]);
+  const { v, p } = args("dispatch", argv, { repo: { type: "string" }, "prompt-file": { type: "string" }, title: { type: "string" }, model: { type: "string" }, effort: { type: "string" }, force: { type: "boolean" }, "findings-checked": { type: "boolean" } }, [2, 2]);
   const [name, ticket] = p as [string, string];
   const force = !!v.force;
   const checked = !!v["findings-checked"];
+  const overrides = launchOverrides(v);
   // only a live session's fix round has findings to lose
   const ignored = () => checked && console.log(`--findings-checked ignored: no live session's fix round on ${ticket}, so nothing to check`);
   const ag = agentOrDie(ws, name);
   if (!validKey(ws, ticket)) throw new FactoryError(`${pyRepr(ticket)} is ${KEY_HINT}`);
   if (ag.role === "designer") {
     if (str(v.repo)) throw new FactoryError(`a designer reads every repo and works in none, so it takes no --repo`);
-    dispatchDesigner(ws, ag, ticket, force, str(v["prompt-file"]));
+    dispatchDesigner(ws, ag, ticket, force, str(v["prompt-file"]), overrides);
     ignored();
     titled(ws, ticket, str(v.title));
     return;
@@ -537,6 +546,7 @@ function cmdDispatch(ws: Workspace, argv: string[]) {
       keep();
       transition(ws, ticket, "building", { agent: name, stack: keptStack, worktree: s.cwd, evidence: `back on the board on the live session ${s.id}, context kept` });
       console.log(`${name} is still on ${ticket} (${s.id}), so it keeps its context.`);
+      if (overrides.model || overrides.effort) console.log(`  --model/--effort ignored: ${name} keeps its live session`);
       ignored();
       const noSlot = ag.host ? null : slotless(ws, keptStack, ticket, s.cwd ?? "");
       if (noSlot) console.log(`  warning: ${noSlot}\n  Put that in the brief.`);
@@ -586,7 +596,7 @@ function cmdDispatch(ws: Workspace, argv: string[]) {
   const fixing = fixRound || fixOff || cur === "fixing";
   const firstPrompt = fixing ? fixingPrompt(ws, ag, ticket, handoffPath(wt)) : buildingPrompt(ws, ag, ticket, handoffPath(wt));
   const prompt = (given ?? firstPrompt) + (noSlot ? `\n\n${noSlot}` : "");
-  const started = launch(ws, ag, wt, prompt, appendix?.text ?? null, "build");
+  const started = launch(ws, ag, wt, prompt, appendix?.text ?? null, "build", t, overrides);
   if (rec === null || cur === null) {
     transition(ws, ticket, "building", { agent: name, stack, worktree: wt, evidence: `building session ${started.id}` });
   } else {
@@ -628,16 +638,16 @@ function titled(ws: Workspace, ticket: string, given: string | undefined) {
 
 // Reads the prompt and the appendix, and refuses on either, before anything is stopped; the launch
 // it returns starts the session in the role's cwd with both.
-function onDemand(ws: Workspace, ag: Agent, prompt: () => string): () => Session {
+function onDemand(ws: Workspace, ag: Agent, prompt: () => string, overrides?: LaunchOverrides): () => Session {
   const text = prompt();
   const appendix = roleAppendix(ws, ag);
-  return () => launch(ws, ag, roleOf(ws, ag).cwd as string, text, appendix);
+  return () => launch(ws, ag, roleOf(ws, ag).cwd as string, text, appendix, undefined, transportFor(ws, ag), overrides);
 }
 
 // A designer reads every repo and writes none, so it has no worktree or stack: one session in the
 // designers' shared cwd per item. Another round on the same item, after the human sent the design
 // back, goes to the live session if it is still the one that drew it, so it keeps its context.
-function dispatchDesigner(ws: Workspace, ag: Agent, ticket: string, force: boolean, promptFile: string | undefined) {
+function dispatchDesigner(ws: Workspace, ag: Agent, ticket: string, force: boolean, promptFile: string | undefined, overrides?: LaunchOverrides) {
   const name = ag.name;
   const rec = loadRec(ws, ticket);
   const cur = rec?.state ?? null;
@@ -650,7 +660,7 @@ function dispatchDesigner(ws: Workspace, ag: Agent, ticket: string, force: boole
   const human = ws.config.human.name;
   const d = rec?.design;
   const links = d && (d.canvas || d.slides) ? `  the last round: canvas ${d.canvas ?? "-"} slides ${d.slides ?? "-"}` : "";
-  const ready = () => onDemand(ws, ag, () => (promptFile ? readFileSync(promptFile, "utf8") : designerPrompt(ws, ag, ticket)));
+  const ready = () => onDemand(ws, ag, () => (promptFile ? readFileSync(promptFile, "utf8") : designerPrompt(ws, ag, ticket)), overrides);
   let go: (() => Session) | undefined;
   const t = transportFor(ws, ag);
   const s = findSession(t, name);
@@ -659,6 +669,7 @@ function dispatchDesigner(ws: Workspace, ag: Agent, ticket: string, force: boole
     if (on?.ticket === ticket && !force) {
       if (cur !== "designing") transition(ws, ticket, "designing", { agent: name, evidence: `another round sent to the live session ${s.id}, context kept` });
       console.log(`${name} is still on ${ticket} (${s.id}), so it keeps its context.`);
+      if (overrides?.model || overrides?.effort) console.log(`  --model/--effort ignored: ${name} keeps its live session`);
       if (links) console.log(links);
       console.log(`  next: SendMessage to ${name}: what ${human} asked to change, word for word`);
       return;
@@ -733,15 +744,16 @@ function cmdStop(ws: Workspace, argv: string[]) {
 // that makes two passes agree for the wrong reason. Reviewers are interchangeable, so this takes
 // the first free one in config order and refuses only when every one is occupied.
 function cmdReview(ws: Workspace, argv: string[]) {
-  const { v } = args("review", argv, { "prompt-file": { type: "string" }, name: { type: "string" }, force: { type: "boolean" } }, [0, 0]);
+  const { v } = args("review", argv, { "prompt-file": { type: "string" }, name: { type: "string" }, model: { type: "string" }, effort: { type: "string" }, force: { type: "boolean" } }, [0, 0]);
   let names = byRole(ws, "reviewer").map((a) => a.name);
   const want = str(v.name);
   if (want) {
     if (!names.includes(want)) throw new FactoryError(`${pyRepr(want)} is not a reviewer. Reviewers: ${names.join(", ")}`);
     names = [want];
   }
+  const overrides = launchOverrides(v);
   const promptFile = str(v["prompt-file"]);
-  const ready = (name: string) => onDemand(ws, agentOrDie(ws, name), () => (promptFile ? readFileSync(promptFile, "utf8") : reviewerPrompt(ws)));
+  const ready = (name: string) => onDemand(ws, agentOrDie(ws, name), () => (promptFile ? readFileSync(promptFile, "utf8") : reviewerPrompt(ws)), overrides);
   const busy: string[] = [];
   for (const name of names) {
     const t = via(ws, name);

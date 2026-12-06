@@ -17,8 +17,9 @@ const SUPERVISOR = join(dirname(fileURLToPath(import.meta.url)), "agy-supervisor
 // How long a start waits for its supervisor to send the first prompt, or to fail.
 export const START_WAIT_MS = 60_000;
 
-// Remote control, autocompact and permission mode have no ACP counterpart: every call is put to
-// the supervisor whatever the mode, and `agy acp` takes no remote-control flag.
+// Remote control and permission mode have no ACP counterpart: every call is put to the supervisor
+// whatever the mode, and `agy acp` takes no remote-control flag. Autocompact is enforced by the
+// supervisor at turn-end via `/compact`.
 function launchArgs(spec: LaunchSpec): string[] {
   const args = ["--name", spec.name, "--role", spec.role];
   if (spec.workspace) args.push("--workspace", spec.workspace);
@@ -27,6 +28,7 @@ function launchArgs(spec: LaunchSpec): string[] {
   for (const d of spec.addDirs) args.push("--add-dir", d);
   if (spec.model) args.push("--model", spec.model);
   if (spec.effort) args.push("--effort", spec.effort);
+  if (spec.autocompact) args.push("--autocompact", spec.autocompact);
   if (spec.appendixPath) args.push("--appendix", spec.appendixPath);
   if (spec.mcpConfig) args.push("--mcp-config", spec.mcpConfig);
   args.push("--prompt", spec.prompt);

@@ -14,6 +14,12 @@ export function agyBin(): string {
 }
 
 export const agySettingsFile = () => process.env.SF_AGY_SETTINGS || join(homedir(), ".gemini", "antigravity-cli", "settings.json");
+// Where agy writes per-conversation brain transcripts (including subagents that never get a
+// projects/ file). Isolated under SF_AGY_HOME when set, unless SF_AGY_BRAIN overrides it.
+export const agyBrainDir = () =>
+  process.env.SF_AGY_BRAIN || (process.env.SF_AGY_HOME ? join(process.env.SF_AGY_HOME, "brain") : join(homedir(), ".gemini", "antigravity-cli", "brain"));
+export const agyBrainTranscript = (sessionId: string) => join(agyBrainDir(), sessionId, ".system_generated", "logs", "transcript.jsonl");
+export const agyAnalyticsEnabled = () => !!process.env.SF_AGY_BRAIN || !!process.env.SF_AGY_HOME || !process.env.CLAUDE_CONFIG_DIR;
 
 export const sessionsDir = () => join(agyHome(), "sessions");
 export const sessionDir = (id: string) => join(sessionsDir(), id);

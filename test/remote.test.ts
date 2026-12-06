@@ -644,3 +644,40 @@ test("a host's ssh destination for its transcripts: its name unless given, and n
     assert.deepEqual(problems(withHost("http://x:1", `ssh = "${bad}"`)), [`hosts.far.ssh: must be an ssh destination, an alias or user@host, got "${bad}"`]);
   assert.deepEqual(problems(withHost("http://x:1", 'ssh = ""')), ['hosts.far.ssh: must be a non-empty string, got ""']);
 });
+
+test("dispatch and review forward --model and --effort overrides locally and to remote hosts", async () => {
+  // Remote builder (cal) + remote reviewer (rae) over fakeDaemon
+  const dir = workspace(hostedCal("http://placeholder:1"));
+  const d = await fakeDaemon(dir, sha(join(dir, "daemon.toml"), join(dir, "workspace.toml")), true);
+  after(() => d.proc.kill());
+  writeFileSync(join(dir, "factory.toml"), hostedCal(d.url));
+  mkdirSync(join(dir, "briefs"), { recursive: true });
+  writeFileSync(join(dir, "briefs", "app.md"), "app brief\n");
+
+  const r1 = factory(dir, ["dispatch", "cal", "TEST-42", "--model", "gemini-4-hydrogen", "--effort", "medium"]);
+  assert.equal(r1.status, 0, r1.stderr);
+  const calStart = d.requests().find((q) => q.method === "POST" && q.url === "/agents/cal/start");
+  assert.equal(calStart?.body?.model, "gemini-4-hydrogen");
+  assert.equal(calStart?.body?.effort, "medium");
+
+  const r2 = factory(dir, ["review", "--force", "--model", "gemini-4-hydrogen", "--effort", "medium"]);
+  assert.equal(r2.status, 0, r2.stderr);
+  const raeStarts = d.requests().filter((q) => q.method === "POST" && q.url === "/agents/rae/start");
+  assert.equal(raeStarts.at(-1)?.body?.model, "gemini-4-hydrogen");
+  assert.equal(raeStarts.at(-1)?.body?.effort, "medium");
+
+  // Without flags, model and effort are omitted from the remote payload for backward compatibility
+  const r3 = factory(dir, ["review", "--force"]);
+  assert.equal(r3.status, 0, r3.stderr);
+  const raePlain = d.requests().filter((q) => q.method === "POST" && q.url === "/agents/rae/start").at(-1)?.body;
+  assert.equal("model" in (raePlain ?? {}), false);
+  assert.equal("effort" in (raePlain ?? {}), false);
+
+  // Empty values are rejected as usage errors
+  const bad1 = factory(dir, ["dispatch", "cal", "TEST-43", "--model", "  "]);
+  assert.equal(bad1.status, 2);
+  assert.match(bad1.stderr, /--model must be a non-empty string/);
+  const bad2 = factory(dir, ["review", "--effort", ""]);
+  assert.equal(bad2.status, 2);
+  assert.match(bad2.stderr, /--effort must be a non-empty string/);
+});

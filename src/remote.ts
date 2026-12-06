@@ -3,8 +3,9 @@
 //
 //   GET  /agents[?all=1]          {sessions}: that machine's `claude agents --json`, each session
 //                                 with `alive`, which only that machine can tell
-//   POST /agents/<name>/start     {cwd, prompt, appendix, phase} -> {id}; the daemon renders the
-//                                 claude command line from its own copy of the config
+//   POST /agents/<name>/start     {cwd, prompt, appendix, phase, model?, effort?} -> {id}; the
+//                                 daemon renders the command line from its own copy of the config,
+//                                 with optional per-launch model/effort overrides
 //   POST /agents/<name>/stop      {id, remove}
 //
 // A builder with a host has its repos' checkouts there too, and its worktrees are made and checked
@@ -190,7 +191,10 @@ export function remote(h: Host): Transport {
     },
     // The appendix goes as text, and the daemon writes it and renders the command line there.
     start(req) {
-      const r = callSync(h, "POST", agentPath(req.agent.name, "start"), { cwd: req.cwd, prompt: req.prompt, appendix: req.appendix, phase: req.phase ?? null },
+      const body: Record<string, unknown> = { cwd: req.cwd, prompt: req.prompt, appendix: req.appendix, phase: req.phase ?? null };
+      if (req.model) body.model = req.model;
+      if (req.effort) body.effort = req.effort;
+      const r = callSync(h, "POST", agentPath(req.agent.name, "start"), body,
         req.timeoutMs ? Math.max(1_000, Math.min(60_000, req.timeoutMs - CHILD_SLACK_MS)) : 60_000);
       return typeof r.body.id === "string" ? r.body.id : "?";
     },

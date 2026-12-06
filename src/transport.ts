@@ -27,6 +27,9 @@ export interface StartRequest {
   phase: Phase;
   args: (appendixPath: string | null) => string[];
   env: NodeJS.ProcessEnv;
+  // Per-launch overrides of the agent/role default model and effort.
+  model?: string;
+  effort?: string;
   // How long the start may take, for a caller with a deadline (the hook's wake).
   timeoutMs?: number;
 }

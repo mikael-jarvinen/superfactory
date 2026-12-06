@@ -44,11 +44,29 @@ export type Runner = (script: string) => Promise<string>;
 export const PROBE = String.raw`
 import base64, json, os, re, sys
 
+def agy_enabled():
+    return bool(os.environ.get("SF_AGY_BRAIN") or os.environ.get("SF_AGY_HOME") or not os.environ.get("CLAUDE_CONFIG_DIR"))
+
+def agy_projects_root():
+    agy = os.environ.get("SF_AGY_HOME") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "superfactory", "antigravity")
+    return os.path.join(agy, "projects")
+
+def brain_root():
+    if not agy_enabled():
+        return None
+    if os.environ.get("SF_AGY_BRAIN"):
+        return os.environ["SF_AGY_BRAIN"]
+    if os.environ.get("SF_AGY_HOME"):
+        return os.path.join(os.environ["SF_AGY_HOME"], "brain")
+    return os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "brain")
+
+def brain_transcript(broot, cid):
+    return os.path.join(broot, cid, ".system_generated", "logs", "transcript.jsonl")
+
 def project_roots():
     roots = [os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")]
-    if os.environ.get("SF_AGY_HOME") or not os.environ.get("CLAUDE_CONFIG_DIR"):
-        agy = os.environ.get("SF_AGY_HOME") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "superfactory", "antigravity")
-        roots.append(os.path.join(agy, "projects"))
+    if agy_enabled():
+        roots.append(agy_projects_root())
     return roots
 
 def projects_for(cwd):
@@ -58,9 +76,15 @@ def projects_for(cwd):
 MARK = "--sf-transcripts--"
 KEEP = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 AGY_KEEP = ("inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens") + KEEP
+BRAIN_KEEP = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+SUB_CALL_RE = re.compile(rb'"(?:id|toolCallId|tool_use_id)"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):call_', re.I)
+CREATED_SUB_RE = re.compile(r'Created the following subagent:\s*\{\s*"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"', re.I)
 
 def slim(line):
-    if b'"agent-name"' not in line and not (b'"usage"' in line and (b'"assistant"' in line or b'"turn-end"' in line)):
+    is_usage = b'"usage"' in line and (b'"assistant"' in line or b'"turn-end"' in line)
+    is_brain = b'"created_at"' in line and (b'"input_tokens"' in line or b'"output_tokens"' in line or b'"cache_read_tokens"' in line or b'"cache_write_tokens"' in line)
+    if b'"agent-name"' not in line and not is_usage and not is_brain:
         return None
     try:
         d = json.loads(line)
@@ -77,6 +101,16 @@ def slim(line):
         if not usage:
             return None
         return json.dumps({"type": "turn-end", "timestamp": d.get("timestamp"), "model": d.get("model"), "usage": usage}, separators=(",", ":"))
+    if is_brain and d.get("type") not in ("assistant", "turn-end") and isinstance(d.get("created_at"), str):
+        toks = {k: d[k] for k in BRAIN_KEEP if isinstance(d.get(k), (int, float)) and not isinstance(d.get(k), bool)}
+        if not toks:
+            return None
+        out = {"type": d.get("type"), "created_at": d.get("created_at"), **toks}
+        if isinstance(d.get("step_index"), int) and not isinstance(d.get("step_index"), bool):
+            out["step_index"] = d["step_index"]
+        if isinstance(d.get("model"), str):
+            out["model"] = d["model"]
+        return json.dumps(out, separators=(",", ":"))
     m = d.get("message") if isinstance(d.get("message"), dict) else {}
     u = m.get("usage")
     if d.get("type") != "assistant" or not isinstance(u, dict):
@@ -120,7 +154,73 @@ def fresh(p, since):
     except OSError:
         return False
 
-def files(d, since):
+def agy_project_sids():
+    ids = set()
+    root = agy_projects_root()
+    try:
+        dirs = os.listdir(root)
+    except OSError:
+        return ids
+    for d in dirs:
+        try:
+            for n in os.listdir(os.path.join(root, d)):
+                if n.endswith(".jsonl"):
+                    ids.add(n[:-len(".jsonl")].lower())
+        except OSError:
+            pass
+    return ids
+
+def brain_links(broot, cid, cache):
+    if cid in cache:
+        return cache[cid]
+    found = set()
+    bp = brain_transcript(broot, cid)
+    try:
+        with open(bp, "rb") as f:
+            for raw in f:
+                if b"Created the following subagent" not in raw:
+                    continue
+                try:
+                    d = json.loads(raw)
+                except Exception:
+                    continue
+                c = d.get("content") if isinstance(d, dict) else None
+                if isinstance(c, str):
+                    for m in CREATED_SUB_RE.finditer(c):
+                        found.add(m.group(1).lower())
+    except OSError:
+        pass
+    cache[cid] = found
+    return found
+
+def proj_subagents(path):
+    found = set()
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                if b":call_" not in raw:
+                    continue
+                for m in SUB_CALL_RE.finditer(raw):
+                    found.add(m.group(1).decode("ascii").lower())
+    except OSError:
+        pass
+    return found
+
+def agy_subagent_paths(proj_path, sid, broot, proj_sids, link_cache):
+    root_id = sid.lower()
+    seen = set()
+    queue = list(proj_subagents(proj_path) | brain_links(broot, sid, link_cache))
+    while queue:
+        cid = queue.pop(0).lower()
+        if cid == root_id or cid in seen or cid in proj_sids:
+            continue
+        seen.add(cid)
+        for nxt in brain_links(broot, cid, link_cache):
+            if nxt not in seen:
+                queue.append(nxt)
+    return [brain_transcript(broot, cid) for cid in sorted(seen)]
+
+def files(d, since, broot, proj_sids, link_cache):
     try:
         names = sorted(os.listdir(d))
     except OSError:
@@ -130,18 +230,21 @@ def files(d, since):
         p = os.path.join(d, n)
         if not n.endswith(".jsonl") or not fresh(p, since):
             continue
-        sub = os.path.join(d, n[:-len(".jsonl")], "subagents")
+        sid = n[:-len(".jsonl")]
+        sub = os.path.join(d, sid, "subagents")
         try:
             subs = [os.path.join(sub, s) for s in sorted(os.listdir(sub)) if s.endswith(".jsonl")]
         except OSError:
             subs = []
-        got.append({"p": p, "subs": [s for s in subs if fresh(s, since)]})
+        if broot and UUID_RE.match(sid):
+            subs.extend(agy_subagent_paths(p, sid, broot, proj_sids, link_cache))
+        got.append({"p": p, "subs": [s for s in dict.fromkeys(subs) if fresh(s, since)]})
     return got
 
-def collect(dirs, since, offsets, data):
+def collect(dirs, since, offsets, data, broot, proj_sids, link_cache):
     seen = []
     for d in dirs:
-        for f in files(d, since):
+        for f in files(d, since, broot, proj_sids, link_cache):
             seen.append(f)
             for p in [f["p"]] + f["subs"]:
                 take(p, offsets.get(p, 0), data)
@@ -149,9 +252,12 @@ def collect(dirs, since, offsets, data):
 
 def main(q):
     listing, data = {}, {}
+    broot = brain_root()
+    proj_sids = agy_project_sids() if broot else set()
+    link_cache = {}
     for cwd in q["cwds"]:
         dirs = dict.fromkeys(projects_for(cwd) + projects_for(os.path.realpath(cwd)))
-        listing[cwd] = collect(dirs, q["since"], q["offsets"], data)
+        listing[cwd] = collect(dirs, q["since"], q["offsets"], data, broot, proj_sids, link_cache)
     if q.get("all") is not None:
         dirs = []
         for root in project_roots():
@@ -159,7 +265,26 @@ def main(q):
                 dirs.extend(os.path.join(root, n) for n in sorted(os.listdir(root)))
             except OSError:
                 pass
-        listing["*"] = collect(dirs, q["all"], q["offsets"], data)
+        all_files = collect(dirs, q["all"], q["offsets"], data, broot, proj_sids, link_cache)
+        if broot:
+            listed = set()
+            for f in all_files:
+                listed.add(f["p"])
+                listed.update(f["subs"])
+            try:
+                cids = sorted(os.listdir(broot))
+            except OSError:
+                cids = []
+            for cid in cids:
+                if cid.lower() in proj_sids:
+                    continue
+                bp = brain_transcript(broot, cid)
+                if bp in listed or not fresh(bp, q["all"]):
+                    continue
+                listed.add(bp)
+                take(bp, q["offsets"].get(bp, 0), data)
+                all_files.append({"p": bp, "subs": []})
+        listing["*"] = all_files
     sys.stdout.write("\n" + MARK + "\n" + json.dumps({"listing": listing, "data": data}, separators=(",", ":")))
 `;
 
