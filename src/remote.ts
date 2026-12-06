@@ -7,6 +7,8 @@
 //                                 daemon renders the command line from its own copy of the config,
 //                                 with optional per-launch model/effort overrides
 //   POST /agents/<name>/stop      {id, remove}
+//   POST /agents/<name>/deliver   {id, text, from}
+//   POST /agents/<name>/model     {model?, effort?} -> {applied, queued, model, effort, pendingModel?, pendingEffort?}
 //
 // A builder with a host has its repos' checkouts there too, and its worktrees are made and checked
 // there. These carry names only, never paths; the daemon finds the checkout, the base and the
@@ -17,9 +19,9 @@
 //   POST /agents/<name>/worktree/remove   {repo, ticket} -> {ok, said}
 //   GET  /repos/<key>/checkout            {top, origin}, for the doctor
 //
-// On the worktree, worktree/left and worktree/remove routes, 422 {error} means the daemon was asked
-// and refused the operation itself (a directory in the way of a worktree, say); that is an error
-// here, not an unknown host. On every other route a 422 is an unknown host.
+// On the model, worktree, worktree/left and worktree/remove routes, 422 {error} means the daemon
+// was asked and refused the operation itself (a directory in the way of a worktree, or an unknown
+// model, say); that is an error here, not an unknown host. On every other route a 422 is an unknown host.
 //
 // Each request carries the token (Authorization: Bearer) and the sha256 of the host's hash_files,
 // their bytes one after another in order (X-Factory-Hash): the daemon's config and the workspace
@@ -32,7 +34,8 @@ import type { Host, PrimaryHost } from "./config.js";
 import { validKey } from "./state.js";
 import type { Session } from "./fleet.js";
 import { LISTING_TIMEOUT_MS } from "./backends/claude.js";
-import { local, type Transport, type WorktreeRequest } from "./transport.js";
+import { backendFor } from "./backends/index.js";
+import { local, localFor, type ModelUpdateResult, type Transport, type WorktreeRequest } from "./transport.js";
 import type { Workspace } from "./workspace.js";
 import { FactoryError } from "./util.js";
 
@@ -177,6 +180,19 @@ const listed = (h: Host, r: Reply): Session[] => {
 const agentPath = (name: string, op: string) => `/agents/${encodeURIComponent(name)}/${op}`;
 const names = (q: WorktreeRequest) => ({ repo: q.repo.key, ticket: q.ticket });
 
+const modelResult = (h: Host, body: Record<string, unknown>): ModelUpdateResult => {
+  if (typeof body.applied !== "boolean" || typeof body.queued !== "boolean")
+    throw new Unreachable(h.name, "its model reply is not {applied, queued, model, effort}");
+  return {
+    applied: body.applied,
+    queued: body.queued,
+    model: typeof body.model === "string" ? body.model : null,
+    effort: typeof body.effort === "string" ? body.effort : null,
+    ...(typeof body.pendingModel === "string" ? { pendingModel: body.pendingModel } : {}),
+    ...(typeof body.pendingEffort === "string" ? { pendingEffort: body.pendingEffort } : {}),
+  };
+};
+
 export function remote(h: Host): Transport {
   return {
     where: h.name,
@@ -202,6 +218,13 @@ export function remote(h: Host): Transport {
     },
     deliver(name, s, text, from) {
       callSync(h, "POST", agentPath(name, "deliver"), { id: s.id, text, from }, 30_000);
+    },
+    setModel(name, update) {
+      const body: Record<string, unknown> = {};
+      if (update.model !== undefined) body.model = update.model;
+      if (update.effort !== undefined) body.effort = update.effort;
+      const r = checked(h, exchange(h, "POST", agentPath(name, "model"), body, 30_000), true);
+      return modelResult(h, r.body);
     },
     // A fetch of origin comes first, so this has a start's time.
     worktree(q) {
@@ -264,6 +287,29 @@ export function serveCheckout(ws: Workspace, me: string, key: string): Served {
   const repo = ws.config.repos[key];
   if (!repo || repo.host !== me) return { status: 404, body: { error: `no repo ${key} on ${me}` } };
   return { status: 200, body: { ...local.checkout(repo) } };
+}
+
+// POST /agents/<name>/model for a daemon whose host is `me`, after it has checked the token, hash
+// and roster: validates the body and applies/queues the live model/effort update via the local
+// transport for the agent's backend.
+export function serveModel(ws: Workspace, me: string, name: string, body: Record<string, unknown>): Served {
+  const agent = ws.config.agents.find((a) => a.name === name);
+  if (!agent) return { status: 404, body: { error: `${name} is not in the workspace config` } };
+  if (agent.host !== me) return { status: 404, body: { error: `${name} runs on ${agent.host ?? "the primary"}, not ${me}` } };
+  const model = typeof body.model === "string" ? body.model.trim() : body.model === undefined ? undefined : null;
+  const effort = typeof body.effort === "string" ? body.effort.trim() : body.effort === undefined ? undefined : null;
+  if (model === null || model === "") return { status: 400, body: { error: "model must be a non-empty string" } };
+  if (effort === null || effort === "") return { status: 400, body: { error: "effort must be a non-empty string" } };
+  if (model === undefined && effort === undefined) return { status: 400, body: { error: "at least one of model or effort is required" } };
+  const be = backendFor(agent);
+  if (!be.setModel) return { status: 422, body: { error: `${name} runs under ${be.name}, which does not support live model updates` } };
+  try {
+    const res = localFor(agent.backend).setModel(name, { ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
+    return { status: 200, body: { ...res } };
+  } catch (e) {
+    if (e instanceof FactoryError) return { status: 422, body: { error: e.message } };
+    throw e;
+  }
 }
 
 // For the doctor: why the host cannot be asked, or null when it answers.

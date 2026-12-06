@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import type { ModelUpdateResult } from "./backend.js";
 
 export const agyHome = () =>
   process.env.SF_AGY_HOME || join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "superfactory", "antigravity");
@@ -24,6 +25,7 @@ export const agyAnalyticsEnabled = () => !!process.env.SF_AGY_BRAIN || !!process
 export const sessionsDir = () => join(agyHome(), "sessions");
 export const sessionDir = (id: string) => join(sessionsDir(), id);
 export const inboxDir = (id: string) => join(sessionDir(id), "inbox");
+export const controlDir = (id: string) => join(sessionDir(id), "control");
 export const transcriptsDir = () => join(agyHome(), "projects");
 // A cwd's transcripts: the cwd with every character but a letter or digit made "-", as Claude's.
 export const projectDir = (cwd: string) => join(transcriptsDir(), cwd.replace(/[^A-Za-z0-9]/g, "-"));
@@ -55,6 +57,9 @@ export interface AgyState {
   agentStamp?: string | null;
   sessionId: string | null;
   model: string | null;
+  effort?: string | null;
+  pendingModel?: string;
+  pendingEffort?: string;
   transcript: string | null;
   startedAt: number;
   updatedAt: string;
@@ -121,6 +126,73 @@ export function inbox(id: string): InboxMessage[] {
       const m = JSON.parse(readFileSync(join(inboxDir(id), n), "utf8")) as { text?: unknown; at?: unknown; from?: unknown };
       if (typeof m.text !== "string" || !m.text) return [];
       return [{ file: n, text: m.text, at: typeof m.at === "string" ? m.at : null, from: typeof m.from === "string" ? m.from : null }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+export interface ControlRequest {
+  file: string;
+  op: "setModel";
+  model?: string;
+  effort?: string;
+  at: string | null;
+}
+
+export interface ControlResponse {
+  ok: boolean;
+  result?: ModelUpdateResult;
+  error?: string;
+  at: string;
+}
+
+let controlSent = 0;
+export function enqueueControl(id: string, req: { op: "setModel"; model?: string; effort?: string }): string {
+  const dir = controlDir(id);
+  mkdirSync(dir, { recursive: true });
+  const name = `${Date.now().toString().padStart(15, "0")}-${(controlSent++).toString().padStart(6, "0")}-${randomBytes(4).toString("hex")}.req.json`;
+  writeJson(join(dir, name), { ...req, at: new Date().toISOString() });
+  return name;
+}
+
+export function controlResultPath(id: string, reqFile: string): string {
+  return join(controlDir(id), reqFile.replace(/\.req\.json$/, ".res.json"));
+}
+
+export function writeControlResult(id: string, reqFile: string, res: Omit<ControlResponse, "at">): void {
+  mkdirSync(controlDir(id), { recursive: true });
+  writeJson(controlResultPath(id, reqFile), { ...res, at: new Date().toISOString() });
+}
+
+export function readControlResult(resPath: string): ControlResponse | null {
+  try {
+    const r = JSON.parse(readFileSync(resPath, "utf8")) as Partial<ControlResponse>;
+    if (typeof r?.ok !== "boolean") return null;
+    return { ok: r.ok, ...(r.result ? { result: r.result } : {}), ...(typeof r.error === "string" ? { error: r.error } : {}), at: typeof r.at === "string" ? r.at : "" };
+  } catch {
+    return null;
+  }
+}
+
+export function controlRequests(id: string): ControlRequest[] {
+  let names: string[];
+  try {
+    names = readdirSync(controlDir(id)).filter((n) => n.endsWith(".req.json")).sort();
+  } catch {
+    return [];
+  }
+  return names.flatMap((n) => {
+    try {
+      const m = JSON.parse(readFileSync(join(controlDir(id), n), "utf8")) as { op?: unknown; model?: unknown; effort?: unknown; at?: unknown };
+      if (m.op !== "setModel") return [];
+      return [{
+        file: n,
+        op: "setModel" as const,
+        ...(typeof m.model === "string" ? { model: m.model } : {}),
+        ...(typeof m.effort === "string" ? { effort: m.effort } : {}),
+        at: typeof m.at === "string" ? m.at : null,
+      }];
     } catch {
       return [];
     }

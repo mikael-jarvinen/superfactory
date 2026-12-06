@@ -5,11 +5,12 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { after, test } from "node:test";
-import { antigravityBackend, listSessions, sessionAlive, startSupervisor, stopSession } from "../src/backends/antigravity.js";
+import { antigravityBackend, listSessions, sessionAlive, setModel, startSupervisor, stopSession } from "../src/backends/antigravity.js";
 import { allStates, readState, sessionDir } from "../src/backends/agy-store.js";
 import { agyHookMissing, agyHooksFile } from "../src/backends/agy-guard.js";
 import { AutoCompactor, mcpServers, modeOf, parseAutocompact, parseSpec, pickValue, stricterKind, tripped, unsafeSettings } from "../src/backends/agy-supervisor.js";
 import { backendFor } from "../src/backends/index.js";
+import { localFor } from "../src/transport.js";
 import { NAME_HEAD_BYTES } from "../src/agent-name.js";
 import { permissionOutcome, READ_ONLY_KINDS, readOnly } from "../src/backends/read-only.js";
 import { ConfigError, loadConfig } from "../src/config.js";
@@ -17,7 +18,7 @@ import { hook, senderName } from "../src/hooks/wake.js";
 import { launchSpec } from "../src/launch.js";
 import { currentBoot, processStart, procStat, stampString } from "../src/stacks/process.js";
 import { openWorkspace } from "../src/workspace.js";
-import { TOML, mainReads, tempWorkspace, until } from "./helpers.js";
+import { factory, TOML, mainReads, tempWorkspace, until } from "./helpers.js";
 
 // Every test here runs agy as the fake (fake-agy.ts), under a home of its own.
 const root = realpathSync(mkdtempSync(join(tmpdir(), "sf-agy-")));
@@ -1017,4 +1018,164 @@ test("agy-supervisor enforces --autocompact at turn-end without looping or inter
     const sid = readState(id)!.sessionId!;
     assert.equal(requests().filter((r) => r.compact && r.sessionId === sid).length, 0, "skipped when /compact is not advertised");
   });
+});
+
+test("live setModel applies immediately when idle, updates state and transcript model, and rejects invalid values atomically", async () => {
+  const id = start("liveidle", "hello", ["--model", "gemini-flash", "--effort", "high"]);
+  const row = () => listSessions().find((s) => s.id === id)!;
+  await until("turn 1 done", () => readState(id)?.state === "done");
+  const sid = readState(id)!.sessionId!;
+  assert.equal(readState(id)!.model, "gemini-flash");
+  assert.equal(readState(id)!.effort, "high");
+
+  // Apply both model and effort (by display name / effort alias) while idle
+  const r1 = setModel(row(), { model: "Gemini Pro", effort: "xhigh" });
+  assert.deepEqual(r1, { applied: true, queued: false, model: "gemini-pro", effort: "extra" });
+  assert.equal(readState(id)!.model, "gemini-pro");
+  assert.equal(readState(id)!.effort, "extra");
+  assert.equal(readState(id)!.pendingModel, undefined);
+  assert.equal(readState(id)!.pendingEffort, undefined);
+
+  const sets = () => requests()
+    .filter((r) => r.method === "session/set_config_option" && r.params.sessionId === sid)
+    .map((r) => [r.params.configId, r.params.value]);
+  assert.deepEqual(sets().slice(-2), [["model", "gemini-pro"], ["thinking", "extra"]]);
+
+  // Apply effort only via localFor("antigravity").setModel without passing session
+  const r2 = localFor("antigravity").setModel("liveidle", { effort: "medium" });
+  assert.deepEqual(r2, { applied: true, queued: false, model: "gemini-pro", effort: "medium" });
+  assert.equal(readState(id)!.effort, "medium");
+
+  // Invalid model or effort is rejected; valid model + invalid effort applies neither (atomic validation)
+  const setsBefore = sets().length;
+  assert.throws(() => setModel(row(), { model: "opus" }), /liveidle's model "opus" is not one this agy offers/);
+  assert.throws(() => setModel(row(), { effort: "turbo" }), /liveidle's effort "turbo" is not one this agy offers/);
+  assert.throws(() => setModel(row(), { model: "gemini-flash", effort: "turbo" }), /liveidle's effort "turbo" is not one this agy offers/);
+  assert.equal(sets().length, setsBefore, "no ACP config change sent on rejected request");
+  assert.equal(readState(id)!.model, "gemini-pro");
+  assert.equal(readState(id)!.effort, "medium");
+
+  // Subsequent turn records the updated model in the transcript
+  antigravityBackend.deliver!(row(), "after-switch");
+  await until("turn 2 done", () => transcript(id).filter((l) => l.type === "turn-end").length === 2 && readState(id)?.state === "done");
+  assert.equal(transcript(id).filter((l) => l.type === "turn-end")[1]!.model, "gemini-pro");
+});
+
+test("live setModel queues mid-turn without interrupting and applies cleanly right after the turn ends", async () => {
+  const id = start("livemid", "hello", ["--model", "gemini-flash", "--effort", "high"]);
+  const row = () => listSessions().find((s) => s.id === id)!;
+  await until("turn 1 done", () => readState(id)?.state === "done");
+  const sid = readState(id)!.sessionId!;
+  const sets = () => requests()
+    .filter((r) => r.method === "session/set_config_option" && r.params.sessionId === sid)
+    .map((r) => [r.params.configId, r.params.value]);
+  const initialSetCount = sets().length;
+
+  // Start a slow turn (1500ms) and wait until it is in flight
+  antigravityBackend.deliver!(row(), "slow");
+  await until("slow turn in flight", () => readState(id)?.state === "working");
+
+  // Request model change mid-turn: validated and queued immediately without interrupting the turn
+  const q1 = setModel(row(), { model: "Gemini Pro" });
+  assert.deepEqual(q1, { applied: false, queued: true, model: "gemini-flash", effort: "high", pendingModel: "gemini-pro" });
+  assert.equal(readState(id)!.state, "working", "in-flight turn was not interrupted");
+  assert.equal(readState(id)!.model, "gemini-flash", "active model stays old until turn ends");
+  assert.equal(readState(id)!.pendingModel, "gemini-pro");
+  assert.equal(sets().length, initialSetCount, "no ACP set_config_option sent while turn is in flight");
+
+  // Second mid-turn update merges effort into pending update
+  const q2 = setModel(row(), { effort: "medium" });
+  assert.deepEqual(q2, { applied: false, queued: true, model: "gemini-flash", effort: "high", pendingModel: "gemini-pro", pendingEffort: "medium" });
+
+  // Invalid mid-turn update is rejected immediately and does not clobber queued update
+  assert.throws(() => setModel(row(), { model: "not-a-model" }), /livemid's model "not-a-model" is not one this agy offers/);
+  assert.equal(readState(id)!.pendingModel, "gemini-pro");
+  assert.equal(readState(id)!.pendingEffort, "medium");
+
+  // Once the slow turn finishes, the turn records the old model and the queued update is applied cleanly
+  await until("slow turn done", () => readState(id)?.state === "done", 10_000);
+  const turnEnds = transcript(id).filter((l) => l.type === "turn-end");
+  assert.equal(turnEnds.length, 2);
+  assert.equal(turnEnds[1]!.stopReason, "end_turn");
+  assert.equal(turnEnds[1]!.model, "gemini-flash");
+  assert.equal(readState(id)!.model, "gemini-pro");
+  assert.equal(readState(id)!.effort, "medium");
+  assert.equal(readState(id)!.pendingModel, undefined);
+  assert.equal(readState(id)!.pendingEffort, undefined);
+  assert.deepEqual(sets().slice(initialSetCount), [["model", "gemini-pro"], ["thinking", "medium"]]);
+
+  // Next turn runs under the updated model
+  antigravityBackend.deliver!(row(), "post-queue");
+  await until("turn 3 done", () => transcript(id).filter((l) => l.type === "turn-end").length === 3 && readState(id)?.state === "done");
+  assert.equal(transcript(id).filter((l) => l.type === "turn-end")[2]!.model, "gemini-pro");
+});
+
+test("setModel refuses stopped/missing sessions and non-antigravity backends, and factory model CLI parses flags end-to-end", async () => {
+  // Non-antigravity backend refusal via transport
+  assert.throws(
+    () => localFor("claude").setModel("ada", { model: "opus" }),
+    /ada runs under claude, which does not support live model updates/,
+  );
+
+  // Help mentions factory model
+  const help = factory(undefined, ["--help"]);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /model <agent> \[--model <m>\] \[--effort <e>\]/);
+
+  const wsDir = tempWorkspace(TOML.replace(
+    'name = "rae"\nrole = "reviewer"',
+    'name = "rae"\nrole = "reviewer"\nbackend = "antigravity"',
+  ));
+  after(() => rmSync(wsDir, { recursive: true, force: true }));
+
+  // CLI argument validation
+  const noArgs = factory(wsDir, ["model"]);
+  assert.equal(noArgs.status, 2);
+  const noFlags = factory(wsDir, ["model", "rae"]);
+  assert.equal(noFlags.status, 2);
+  assert.match(noFlags.stderr, /give at least one of --model or --effort/);
+  const emptyModel = factory(wsDir, ["model", "rae", "--model", "  "]);
+  assert.equal(emptyModel.status, 2);
+  assert.match(emptyModel.stderr, /--model must be a non-empty string/);
+  const emptyEffort = factory(wsDir, ["model", "rae", "--effort", ""]);
+  assert.equal(emptyEffort.status, 2);
+  assert.match(emptyEffort.stderr, /--effort must be a non-empty string/);
+
+  // Unknown agent, non-antigravity agent, and not-running antigravity agent refusals
+  const unknown = factory(wsDir, ["model", "ghost", "--model", "gemini-pro"]);
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /no fleet entry for 'ghost'/);
+  const nonAgy = factory(wsDir, ["model", "ada", "--model", "opus"]);
+  assert.equal(nonAgy.status, 1);
+  assert.match(nonAgy.stderr, /ada runs under claude, which does not support live model updates/);
+  const notRunning = factory(wsDir, ["model", "rae", "--model", "gemini-pro"]);
+  assert.equal(notRunning.status, 1);
+  assert.match(notRunning.stderr, /rae is not running/);
+
+  // Start a local Antigravity session for rae and update it via `factory model`
+  const id = start("rae", "hello", ["--model", "gemini-flash", "--effort", "high"]);
+  await until("rae idle", () => readState(id)?.state === "done");
+  const ok = factory(wsDir, ["model", "rae", "--model", "Gemini Pro", "--effort", "medium"]);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, new RegExp(`rae \\(${id}\\): model=gemini-pro effort=medium`));
+  assert.equal(readState(id)!.model, "gemini-pro");
+  assert.equal(readState(id)!.effort, "medium");
+
+  // Mid-turn CLI call prints queued output
+  antigravityBackend.deliver!(listSessions().find((s) => s.id === id)!, "slow");
+  await until("rae mid-turn", () => readState(id)?.state === "working");
+  const queued = factory(wsDir, ["model", "rae", "--model", "gemini-flash", "--effort", "low"]);
+  assert.equal(queued.status, 0, queued.stderr);
+  assert.match(queued.stdout, new RegExp(`rae \\(${id}\\): queued model=gemini-flash effort=low \\(applied after the current turn\\)`));
+  await until("rae finishes slow turn", () => readState(id)?.state === "done", 10_000);
+  assert.equal(readState(id)!.model, "gemini-flash");
+  assert.equal(readState(id)!.effort, "low");
+
+  // After stop, setModel and CLI refuse cleanly
+  const stoppedRow = listSessions().find((s) => s.id === id)!;
+  stopSession(id, false);
+  assert.throws(() => setModel(stoppedRow, { model: "gemini-pro" }), /not running/);
+  const afterStop = factory(wsDir, ["model", "rae", "--model", "gemini-pro"]);
+  assert.equal(afterStop.status, 1);
+  assert.match(afterStop.stderr, /rae is not running/);
 });
