@@ -34,7 +34,6 @@ import type { Host, PrimaryHost } from "./config.js";
 import { validKey } from "./state.js";
 import type { Session } from "./fleet.js";
 import { LISTING_TIMEOUT_MS } from "./backends/claude.js";
-import { backendFor } from "./backends/index.js";
 import { local, localFor, type ModelUpdateResult, type Transport, type WorktreeRequest } from "./transport.js";
 import type { Workspace } from "./workspace.js";
 import { FactoryError } from "./util.js";
@@ -301,8 +300,6 @@ export function serveModel(ws: Workspace, me: string, name: string, body: Record
   if (model === null || model === "") return { status: 400, body: { error: "model must be a non-empty string" } };
   if (effort === null || effort === "") return { status: 400, body: { error: "effort must be a non-empty string" } };
   if (model === undefined && effort === undefined) return { status: 400, body: { error: "at least one of model or effort is required" } };
-  const be = backendFor(agent);
-  if (!be.setModel) return { status: 422, body: { error: `${name} runs under ${be.name}, which does not support live model updates` } };
   try {
     const res = localFor(agent.backend).setModel(name, { ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
     return { status: 200, body: { ...res } };

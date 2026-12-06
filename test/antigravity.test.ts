@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { after, test } from "node:test";
 import { antigravityBackend, listSessions, sessionAlive, setModel, startSupervisor, stopSession } from "../src/backends/antigravity.js";
-import { allStates, readState, sessionDir } from "../src/backends/agy-store.js";
+import { allStates, controlResultPath, enqueueControl, readControlResult, readState, sessionDir } from "../src/backends/agy-store.js";
 import { agyHookMissing, agyHooksFile } from "../src/backends/agy-guard.js";
 import { AutoCompactor, mcpServers, modeOf, parseAutocompact, parseSpec, pickValue, stricterKind, tripped, unsafeSettings } from "../src/backends/agy-supervisor.js";
 import { backendFor } from "../src/backends/index.js";
@@ -1108,6 +1108,45 @@ test("live setModel queues mid-turn without interrupting and applies cleanly rig
   antigravityBackend.deliver!(row(), "post-queue");
   await until("turn 3 done", () => transcript(id).filter((l) => l.type === "turn-end").length === 3 && readState(id)?.state === "done");
   assert.equal(transcript(id).filter((l) => l.type === "turn-end")[2]!.model, "gemini-pro");
+});
+
+test("queued control requests all finish before a waiting prompt starts", async () => {
+  await withEnv({ FAKE_AGY_CONFIG_DELAY_MS: "250" }, async () => {
+    const id = start("liveorder", "hello", ["--model", "gemini-flash", "--effort", "high"]);
+    const row = () => listSessions().find((s) => s.id === id)!;
+    await until("turn 1 done", () => readState(id)?.state === "done");
+    const sid = readState(id)!.sessionId!;
+
+    // Start applying req1 (model change), then while it is in flight queue req2 (effort change) and an inbox prompt.
+    const f1 = enqueueControl(id, { op: "setModel", model: "gemini-pro" });
+    await until("req1 in flight", () =>
+      requests().some((r) => r.method === "session/set_config_option" && r.params?.sessionId === sid && r.params?.configId === "model" && r.params?.value === "gemini-pro"),
+    );
+    const f2 = enqueueControl(id, { op: "setModel", effort: "low" });
+    antigravityBackend.deliver!(row(), "after-both");
+
+    await until("both control results and turn 2 done", () =>
+      !!readControlResult(controlResultPath(id, f1))
+      && !!readControlResult(controlResultPath(id, f2))
+      && transcript(id).filter((l) => l.type === "turn-end").length === 2
+      && readState(id)?.state === "done",
+      10_000,
+    );
+
+    const r1 = readControlResult(controlResultPath(id, f1))!;
+    const r2 = readControlResult(controlResultPath(id, f2))!;
+    assert.deepEqual(r1.result, { applied: true, queued: false, model: "gemini-pro", effort: "high" });
+    assert.deepEqual(r2.result, { applied: true, queued: false, model: "gemini-pro", effort: "low" });
+    assert.equal(readState(id)!.model, "gemini-pro");
+    assert.equal(readState(id)!.effort, "low");
+
+    // Both config updates must reach agy before the waiting prompt starts.
+    const events = requests()
+      .filter((r) => r.params?.sessionId === sid && (r.method === "session/set_config_option" || r.method === "session/prompt"))
+      .map((r) => (r.method === "session/prompt" ? `prompt:${r.params.prompt?.[0]?.text}` : `set:${r.params.configId}=${r.params.value}`));
+    const afterTurn1 = events.slice(events.indexOf("prompt:hello") + 1);
+    assert.deepEqual(afterTurn1, ["set:model=gemini-pro", "set:thinking=low", "prompt:after-both"]);
+  });
 });
 
 test("setModel refuses stopped/missing sessions and non-antigravity backends, and factory model CLI parses flags end-to-end", async () => {

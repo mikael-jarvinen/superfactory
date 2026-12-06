@@ -263,11 +263,14 @@ async function handle(m: any): Promise<unknown> {
         setImmediate(() => update(sid, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "plan", description: "Plan" }] }));
       }
       return { ...(m.method === "session/new" ? { sessionId: `sess-${process.pid}` } : {}), configOptions: config(), ...modes() };
-    case "session/set_config_option":
+    case "session/set_config_option": {
+      const delay = Number(process.env.FAKE_AGY_CONFIG_DELAY_MS ?? 0);
+      if (delay > 0) await new Promise((r) => setTimeout(r, delay));
       if (m.params?.configId === "mode") setMode(m.params.value);
       else if (m.params?.configId === "model") currentModel = String(m.params.value);
       else if (m.params?.configId === "thinking") currentThinking = String(m.params.value);
       return { configOptions: config() };
+    }
     case "session/set_mode":
       if (!legacy) throw Object.assign(new Error("method not found: session/set_mode"), { code: -32601 });
       setMode(m.params?.modeId);

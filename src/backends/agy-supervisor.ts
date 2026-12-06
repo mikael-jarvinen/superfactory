@@ -642,7 +642,6 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
   });
 
   let busy = false;
-  let applyingConfig = false;
   let drainingControl = false;
   let controlAgain = false;
   let pendingConfig: { model?: string; effort?: string } | null = null;
@@ -720,7 +719,6 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
       writeControlResult(spec.id, req.file, { ok: true, result });
       return;
     }
-    applyingConfig = true;
     try {
       const parts: string[] = [];
       if (resolvedModel) {
@@ -747,10 +745,7 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     } catch (e) {
       save({ model: st.model, effort: st.effort ?? null });
       writeControlResult(spec.id, req.file, { ok: false, error: (e as Error).message });
-    } finally {
-      applyingConfig = false;
     }
-    void pump();
   };
 
   const drainControl = async (): Promise<void> => {
@@ -760,15 +755,21 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     }
     drainingControl = true;
     try {
-      do {
+      for (;;) {
         controlAgain = false;
-        for (const req of controlRequests(spec.id)) {
+        const batch = controlRequests(spec.id);
+        if (!batch.length) {
+          if (controlAgain) continue;
+          break;
+        }
+        for (const req of batch) {
           await handleControlReq(req);
         }
-      } while (controlAgain);
+      }
     } finally {
       drainingControl = false;
     }
+    void pump();
   };
 
   // The next message and its inbox file, which is removed only once its user line is written, so
@@ -782,7 +783,7 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
     return m ? { text: m.text, from: m.from, file: join(inboxDir(spec.id), m.file) } : null;
   };
   const pump = async (): Promise<void> => {
-    if (busy || ended || stopping || applyingConfig) return;
+    if (busy || ended || stopping || drainingControl) return;
     if (!queue.length && !inbox(spec.id).length) return;
     // Both checks come before a message leaves the inbox, so a session they end keeps it there.
     busy = true;
@@ -860,7 +861,6 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
       }
     }
     void drainControl();
-    void pump();
   };
 
   try {
@@ -947,10 +947,9 @@ export async function supervise(spec: SupervisorSpec): Promise<number> {
 
   watch(controlDir(spec.id), () => void drainControl()).on("error", () => {});
   setInterval(() => void drainControl(), 500).unref();
-  await drainControl();
   watch(inboxDir(spec.id), () => void pump()).on("error", () => {});
   setInterval(() => void pump(), 2000).unref();
-  void pump();
+  await drainControl();
   const keep = setInterval(() => {}, 1 << 30);
   const code = await end;
   clearInterval(keep);
