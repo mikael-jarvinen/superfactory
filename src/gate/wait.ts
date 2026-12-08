@@ -13,14 +13,15 @@
 // until asked, so it asks: it posts the gate's trigger comment once per head, and never over an ask
 // the bot has not answered or before its rate limit says a review is available, then waits for the
 // review like any other. An ask posted by hand counts. Once asked, a bot that has posted nothing at
-// the head yet is waited on for the gate's grace from the ask.
+// the head yet is waited on for the gate's grace from the ask. An ask it never answered at all is
+// lost after FACTORY_ASK_UNANSWERED (github.ts), and the next run asks again.
 //
 // Exit codes: 1 not sendable, 2 the gate could not be read, 3 still waiting at the limit, 4 green
 // but held on prose.
 import type { Repo } from "../config.js";
 import type { Workspace } from "../workspace.js";
 import { FactoryError, sleep } from "../util.js";
-import { conversation, gh, holdAsk, Unreadable } from "./github.js";
+import { conversation, gh, holdAsk, lostAsk, Unreadable } from "./github.js";
 import { type Failure, graceS, ready } from "./ready.js";
 import { checkReviewed, seconds, send } from "./send.js";
 
@@ -81,16 +82,19 @@ export function waitAndSend(ws: Workspace, repo: Repo, n: number, reviewed: stri
 }
 
 // Asks the review bot for a review of the head, once: not when it was asked at this head already, in
-// any form and by anyone, and not while holdAsk says no. Says how long ago it was asked, or why not.
+// any form and by anyone, unless the bot never answered that ask and it is lost (lostAsk), and not
+// while holdAsk says no. Says how long ago it was asked, or why not.
 function askOnce(ws: Workspace, repo: Repo, n: number, head: string, body: string, err: (line: string) => void): { since?: number; held?: string } {
   const login = ws.config.gate.reviewBot ?? body.replace(/^@(\S+).*$/, "$1");
   const talk = conversation(repo, n, head, login);
   if (!talk) throw new Unreadable(`cannot read whether "${body}" was already asked at ${head.slice(0, 7)}`);
-  if (talk.lastAsk !== undefined) return { since: Math.round((Date.now() - talk.lastAsk) / 1000) };
+  const lost = lostAsk(talk);
+  if (talk.lastAsk !== undefined && !lost) return { since: Math.round((Date.now() - talk.lastAsk) / 1000) };
   const held = holdAsk(talk);
   if (held) return { held };
   const r = gh("pr", "comment", String(n), "--repo", repo.remote, "--body", body);
   if (r.status !== 0) throw stop(1, `could not post "${body}" -- ${r.stderr.trim() || r.stdout.trim()}`);
+  if (lost) err(`pr-wait: ${login} never answered the ask of ${Math.round((Date.now() - (talk.lastAsk ?? 0)) / 1000)}s ago at ${head.slice(0, 7)}, so it is asked again`);
   err(`pr-wait: posted "${body}" to ask for a review of ${head.slice(0, 7)}`);
   return { since: 0 };
 }

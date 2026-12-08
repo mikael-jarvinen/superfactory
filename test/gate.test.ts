@@ -414,9 +414,11 @@ test("pr-wait asks a review bot that skipped the head, once, and waits for it", 
   const skipped = (title: string) => checkRuns(check("test"), rabbitRun(title, { conclusion: "skipped" }));
   const review = { user: { login: "coderabbitai[bot]" }, commit_id: HEAD, state: "COMMENTED", body: REVIEW_BODY };
   const wait = (over: Routes) => run(green({ [st]: { stdout: { statuses: [] } }, ...over }), ["pr-wait", "web", String(N), HEAD]);
+  // The ask as pr-wait just posted it: an ask it has not answered is asked again only once it is lost.
+  const justAsked = { ...TRIGGER, created_at: new Date().toISOString() };
 
   // it skipped: asked once, then its review lands and the PR is sent
-  let r = wait({ [cr]: skipped("Review skipped"), [rv]: [{ stdout: [] }, { stdout: [] }, { stdout: [review] }], ...asking([], [TRIGGER]) });
+  let r = wait({ [cr]: skipped("Review skipped"), [rv]: [{ stdout: [] }, { stdout: [] }, { stdout: [review] }], ...asking([], [justAsked]) });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.calls.filter((c) => c === POST).length, 1, "asked once, not on every poll");
   assert.match(r.stderr, /posted "@coderabbitai review" to ask for a review of aaaaaaa/);
@@ -424,13 +426,13 @@ test("pr-wait asks a review bot that skipped the head, once, and waits for it", 
 
   // asked, and then rate limited: sent with the remark, asked only the once
   const limited = checkRuns(check("test"), rabbitRun("Review skipped", { conclusion: "skipped" }), rabbitRun("Review rate limited", { started_at: "2026-01-01T10:05:00Z" }));
-  r = wait({ [cr]: [skipped("Review skipped"), limited], [rv]: { stdout: [] }, ...asking([], [TRIGGER]) });
+  r = wait({ [cr]: [skipped("Review skipped"), limited], [rv]: { stdout: [] }, ...asking([], [justAsked]) });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.calls.filter((c) => c === POST).length, 1);
   assert.ok(r.stdout.includes("CodeRabbit is rate limited and has not reviewed aaaaaaa; sent without its review"), r.stdout);
 
   // a second run at the same head finds the ask already made and does not post it again
-  r = wait({ [cr]: skipped("Review paused"), [rv]: [{ stdout: [] }, { stdout: [review] }], ...asking([TRIGGER]) });
+  r = wait({ [cr]: skipped("Review paused"), [rv]: [{ stdout: [] }, { stdout: [review] }], ...asking([justAsked]) });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.calls.filter((c) => c === POST).length, 0);
   // an ask from before the head was pushed was for another head
@@ -460,8 +462,8 @@ test("pr-wait waits on a review bot it asked, timed from the ask, not the head",
   assert.match(r.stderr, /waiting \(\d+s\) on: CodeRabbit has not reviewed aaaaaaa: it has posted nothing at this head/);
   assert.match(r.stdout, /^SENDABLE/m);
 
-  // asked longer ago than the grace: refused
-  r = run(over([TRIGGER]), ["pr-wait", "web", String(N), HEAD]);
+  // asked longer ago than the grace, though not so long that the ask is lost: refused
+  r = run(over([{ ...TRIGGER, created_at: new Date(Date.now() - 900_000).toISOString() }]), ["pr-wait", "web", String(N), HEAD]);
   assert.equal(r.status, 1, r.stderr);
   assert.equal(r.calls.filter((c) => c === POST).length, 0);
   assert.match(r.stderr, /waiting will not clear it:\n {2}- CodeRabbit has not reviewed aaaaaaa: it has posted nothing at this head/);
@@ -1112,7 +1114,7 @@ test("pr-wait-coderabbit asks for the review of the head and waits it out, rate 
   assert.equal(posts(r.calls), 0);
   assert.equal(posts(r.calls, FULL), 1);
   // a word that only ends in "actions" is no answer: the ask stays held, and no full review is asked
-  r = wait({ ...skipped, [rv]: { stdout: [] }, ...asking([asked("@coderabbitai review", ago(3600)), performed(ago(3590), "Transactions performed")]) }, { FACTORY_REVIEW_WAIT_LIMIT: "0" });
+  r = wait({ ...skipped, [rv]: { stdout: [] }, ...asking([asked("@coderabbitai review", ago(3600)), performed(ago(3590), "Transactions performed")]) }, { FACTORY_REVIEW_WAIT_LIMIT: "0", FACTORY_ASK_UNANSWERED: "7200" });
   assert.equal(posts(r.calls), 0);
   assert.equal(posts(r.calls, FULL), 0, r.stderr);
   assert.match(r.stderr, /not answered yet/);
@@ -1281,6 +1283,19 @@ test("CodeRabbit is asked once per head, by the factory, and never over its revi
   assert.equal(posts(r.calls), 1);
   assert.match(r.stderr, /pr-wait: posted "@coderabbitai review" to ask for a review of aaaaaaa/);
   assert.match(r.stdout, /^SENDABLE/m);
+
+  // asked and never answered at all for longer than FACTORY_ASK_UNANSWERED: the ask was lost, so
+  // pr-wait asks again, once, and sends when its review lands
+  const lost = { ...byHand, created_at: now(1900) };
+  r = prWait({ [rv]: [{ stdout: [] }, { stdout: [] }, { stdout: [review] }], ...asking([lost], [lost, { ...TRIGGER, created_at: now(1) }]) });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(posts(r.calls), 1, "a lost ask is asked again");
+  assert.match(r.stderr, /pr-wait: coderabbitai never answered the ask of \d+s ago at aaaaaaa, so it is asked again/);
+  assert.match(r.stdout, /^SENDABLE/m);
+  // the same ask answered, "Action performed", is no lost ask: it is not asked again
+  const performedReply = { body: "<summary>Action performed</summary>\n\nReview triggered.", created_at: now(1890), user: { login: "coderabbitai[bot]" } };
+  r = prWait({ [rv]: [{ stdout: [] }, { stdout: [review] }], ...asking([lost, performedReply]) });
+  assert.equal(posts(r.calls), 0, r.stderr);
 
   // rate limited, its summary saying when the next review is available: not asked before then,
   // though the last ask is older than FACTORY_REVIEW_RETRY

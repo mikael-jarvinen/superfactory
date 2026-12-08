@@ -232,11 +232,28 @@ export function conversation(repo: Repo, n: number, head: string, botLogin: stri
   return talk;
 }
 
+// How long an ask the bot has not answered at all holds the next one, FACTORY_ASK_UNANSWERED
+// seconds (1800). CodeRabbit answers a command within seconds, "Action performed" or "Action not
+// completed", even when rate limited; one it never answered was lost, as during its review outage
+// of 2026-12-08, when every ask on lyyti-classic went unanswered. Without a limit a lost ask held
+// the head for good: nothing would ask again, and an ask by hand is the agents' to refuse.
+export function unansweredLimitS(): number {
+  const v = process.env.FACTORY_ASK_UNANSWERED;
+  const n = v === undefined || v === "" ? 1800 : Number(v);
+  if (!Number.isFinite(n) || n < 0) throw new FactoryError(`$FACTORY_ASK_UNANSWERED must be a number of seconds, got ${JSON.stringify(v)}`, 2);
+  return n;
+}
+
+// The latest ask at this head, when the bot never answered it and it is older than
+// unansweredLimitS(): lost, so the bot may be asked again.
+export const lostAsk = (talk: Conversation, now = Date.now()): boolean =>
+  talk.lastAsk !== undefined && (talk.answeredAt ?? 0) < talk.lastAsk && now - talk.lastAsk >= unansweredLimitS() * 1000;
+
 // Why the bot must not be asked for a review now, or undefined when it may be: an ask at this head
-// it has not answered yet, or a rate limit that names when its next review is available. Each ask
-// it cannot take is a refusal on the PR for everyone reading it.
+// it has not answered yet, unless it is lost, or a rate limit that names when its next review is
+// available. Each ask it cannot take is a refusal on the PR for everyone reading it.
 export function holdAsk(talk: Conversation, now = Date.now()): string | undefined {
-  if (talk.lastAsk !== undefined && (talk.answeredAt ?? 0) < talk.lastAsk)
+  if (talk.lastAsk !== undefined && (talk.answeredAt ?? 0) < talk.lastAsk && !lostAsk(talk, now))
     return `asked ${Math.round((now - talk.lastAsk) / 1000)}s ago and not answered yet`;
   if (talk.nextReviewAt !== undefined && now < talk.nextReviewAt)
     return `rate limited, its next review available in ${Math.ceil((talk.nextReviewAt - now) / 60_000)} min`;
