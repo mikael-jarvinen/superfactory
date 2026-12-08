@@ -177,3 +177,9 @@ model = "sonnet"                          # the queue watcher
 # escalate = ["DUE", "CANNOT", "FAILED"]  # a line with one of these words escalates
 # every_line_in = ["TODO"]                # every line under a "-- TODO... --" title escalates,
 #                                         # except one in parentheses such as "(none)"
+
+# [[watchers.scripts]]                    # a watcher of your own, no model: `factory watch <name>`,
+# name = "jobs"                           # and a launchd job of that name. Run from this directory;
+# command = ["python3", "scripts/jobs.py"]# what it prints is left for the lead as one note, nothing
+# every_minutes = 5                       # printed leaves none. It keeps its own state, so what it
+#                                         # prints is news. Non-zero or over 240 s is a failure line.

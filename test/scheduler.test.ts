@@ -54,6 +54,28 @@ test("the scheduler renders one plist per job from config, labelled by the lead"
 
 // A reviews job that has never run on Linux is a daemon started before config asked for it, which
 // `factory schedule install` does not fix; a restart does.
+// A watcher of the workspace's own is one more job, at its own cadence, running `factory watch <name>`.
+test("each [[watchers.scripts]] entry renders a job of its name, every_minutes apart", () => {
+  const ws = workspace(TOML + '\n[[watchers.scripts]]\nname = "screenshot-jobs"\ncommand = ["python3", "scripts/jobs.py"]\nevery_minutes = 10\n');
+  const out = render(ws, { PATH: "/bin" });
+  const job = out.find((r) => r.job.name === "screenshot-jobs");
+  assert.ok(job, out.map((r) => r.job.label).join(","));
+  assert.equal(job.job.label, "superfactory.ada.screenshot-jobs");
+  const xml = readFileSync(job.path, "utf8");
+  assert.deepEqual(minutes(xml), [0, 10, 20, 30, 40, 50]);
+  assert.ok(xml.includes("<string>watch</string>\n    <string>screenshot-jobs</string>"));
+});
+
+test("a script watcher needs a name of its own and a command", () => {
+  for (const [entry, why] of [
+    ['name = "reviews"\ncommand = ["x"]', /one of the factory's own watchers/],
+    ['name = "Bad Name"\ncommand = ["x"]', /lowercase letters/],
+    ['name = "x"', /command/],
+  ] as const) {
+    assert.throws(() => workspace(TOML + `\n[[watchers.scripts]]\n${entry}\n`), (e: Error) => why.test(e.message), entry);
+  }
+});
+
 test("a missing reviews heartbeat names the fix for this machine's scheduler", () => {
   assert.equal(scheduleFix("linux"), "systemctl --user restart factory-scheduler, which reads config again");
   assert.equal(scheduleFix("darwin"), "factory schedule install");

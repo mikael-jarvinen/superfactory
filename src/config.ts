@@ -183,9 +183,21 @@ export interface Config {
   // colleagueReview: false where nobody reviews as a colleague. your-review then goes straight to
   // done, and colleague-review is no column, no transition and no tracker status.
   gate: { proseRemark?: number; reviewBot?: string; colleagueReview: boolean };
-  watchers: { queueEveryMinutes?: number; reviewsEveryMinutes?: number; roundMinute?: number; model?: string; facts: FactsFile[] };
+  watchers: { queueEveryMinutes?: number; reviewsEveryMinutes?: number; roundMinute?: number; model?: string; facts: FactsFile[]; scripts: ScriptWatcher[] };
   worktree: { toolWritten: string[] };
 }
+
+// A watcher of the workspace's own: a command, run from the workspace directory every `everyMinutes`
+// with no model. What it prints is left for the lead as a note (watchers/script.ts). Its name is its
+// `factory watch <name>` and its launchd job.
+export interface ScriptWatcher {
+  name: string;
+  command: string[];
+  everyMinutes: number;
+}
+
+// The watchers the factory has itself, which a script watcher cannot be named.
+export const BUILTIN_WATCHERS = ["queue", "reviews", "round", "up"];
 
 // A file something outside the factory writes, which the round reads as more facts. A line
 // escalates when it has one of the escalate words, or sits under a section whose title starts with
@@ -760,6 +772,7 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
     roundMinute: w.int("round_minute", false, 0, 59),
     model: w.str("model"),
     facts: [] as FactsFile[],
+    scripts: [] as ScriptWatcher[],
   };
   const factsV = w.raw("facts");
   if (factsV !== undefined && !Array.isArray(factsV)) problems.push(`watchers.facts: must be an array of tables ([[watchers.facts]]), got ${show(factsV)}`);
@@ -771,6 +784,22 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
     const ff = { file: file ?? "", maxAgeMinutes: f.int("max_age_minutes", false, 1), escalate: f.strs("escalate") ?? [], everyLineIn: f.strs("every_line_in") ?? [] };
     f.done();
     if (file) watchers.facts.push(ff);
+  });
+  const scriptsV = w.raw("scripts");
+  if (scriptsV !== undefined && !Array.isArray(scriptsV)) problems.push(`watchers.scripts: must be an array of tables ([[watchers.scripts]]), got ${show(scriptsV)}`);
+  (Array.isArray(scriptsV) ? scriptsV : []).forEach((v, i) => {
+    const where = `watchers.scripts[${i}]`;
+    if (!isTable(v)) return void problems.push(`${where}: must be a table, got ${show(v)}`);
+    const f = reader(problems, where, v);
+    const name = f.str("name", true);
+    const command = f.strs("command", true);
+    const everyMinutes = f.int("every_minutes", false, 1) ?? 5;
+    f.done();
+    if (name !== undefined && !/^[a-z][a-z0-9-]{0,39}$/.test(name)) problems.push(`${where}.name: ${show(name)} must be lowercase letters, digits and hyphens, starting with a letter`);
+    else if (name !== undefined && BUILTIN_WATCHERS.includes(name)) problems.push(`${where}.name: ${show(name)} is one of the factory's own watchers`);
+    else if (name !== undefined && watchers.scripts.some((s) => s.name === name)) problems.push(`${where}.name: ${show(name)} is named twice`);
+    else if (command !== undefined && !command.length) problems.push(`${where}.command: must name a command`);
+    else if (name !== undefined && command !== undefined) watchers.scripts.push({ name, command, everyMinutes });
   });
   w.done();
 

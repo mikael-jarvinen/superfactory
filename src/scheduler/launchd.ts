@@ -1,6 +1,6 @@
 // The scheduler on macOS: launchd agents rendered from [watchers] and installed for this user.
 //
-// Four jobs. The queue watcher, only when there is a tracker to read. The review watcher, every five
+// Four jobs, and one per [[watchers.scripts]] entry at its every_minutes. The queue watcher, only when there is a tracker to read. The review watcher, every five
 // minutes unless [watchers] reviews_every_minutes says otherwise (0 turns it off): it runs no model,
 // so its cadence costs GitHub calls and nothing else. The round, once an hour. And `factory up`, at login and twice an hour: the daemon retires a session that sat idle for a
 // day and then exits, and `up` starts the lead fresh when nothing is running and
@@ -10,7 +10,7 @@
 // paths, which never belong in a tracked file, and they are rebuilt from config on every install.
 // The installed copy goes to ~/Library/LaunchAgents, because that is the only place launchd loads
 // an agent from at login.
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +24,8 @@ import { die, run } from "../util.js";
 const CLI = fileURLToPath(new URL("../cli.js", import.meta.url));
 
 export const JOB_NAMES = ["queue", "reviews", "round", "up"] as const;
-export type JobName = (typeof JOB_NAMES)[number];
+// The factory's own jobs, or a [[watchers.scripts]] watcher by its name.
+export type JobName = (typeof JOB_NAMES)[number] | (string & {});
 
 export interface Calendar {
   Hour?: number;
@@ -66,6 +67,8 @@ export function jobs(ws: Workspace): Job[] {
     out.push({ name: "reviews", label: label(ws, "reviews"), args: [...base, "watch", "reviews"], calendar: every(reviews, "reviews_every_minutes"), runAtLoad: false });
   out.push({ name: "round", label: label(ws, "round"), args: [...base, "watch", "round"], calendar: [{ Minute: w.roundMinute ?? 7 }], runAtLoad: false });
   out.push({ name: "up", label: label(ws, "up"), args: [...base, "up"], calendar: UP_AT, runAtLoad: true });
+  for (const s of w.scripts)
+    out.push({ name: s.name, label: label(ws, s.name), args: [...base, "watch", s.name], calendar: every(s.everyMinutes, `scripts.${s.name}.every_minutes`), runAtLoad: false });
   return out;
 }
 
@@ -134,6 +137,19 @@ export function render(ws: Workspace, env: NodeJS.ProcessEnv = process.env): { j
 const launchctl = (...args: string[]) => run(process.env.LAUNCHCTL_BIN || "launchctl", args);
 const agentsDir = () => join(homedir(), "Library", "LaunchAgents");
 const installed = (l: string) => join(agentsDir(), `${l}.plist`);
+
+// Every job this workspace may have installed: the factory's own, and any under its label prefix,
+// such as a script watcher config no longer names.
+function knownLabels(ws: Workspace): string[] {
+  const prefix = label(ws, "");
+  let names: string[] = [];
+  try {
+    names = readdirSync(agentsDir()).filter((f) => f.startsWith(prefix) && f.endsWith(".plist")).map((f) => f.slice(0, -".plist".length));
+  } catch {
+    // no LaunchAgents yet
+  }
+  return [...new Set([...JOB_NAMES.map((n) => label(ws, n)), ...names])];
+}
 const domain = () => `gui/${process.getuid?.() ?? ""}`;
 
 function requireMac(): void {
@@ -175,8 +191,8 @@ export function install(ws: Workspace, out: (line: string) => void = console.log
     }
   }
   // A job config no longer asks for, such as the queue watcher after the tracker went to none.
-  const names = new Set(rendered.map((r) => r.job.name));
-  for (const name of JOB_NAMES.filter((n) => !names.has(n))) remove(label(ws, name), out);
+  const labels = new Set(rendered.map((r) => r.job.label));
+  for (const l of knownLabels(ws).filter((l) => !labels.has(l))) remove(l, out);
   return rc;
 }
 
@@ -189,7 +205,7 @@ function remove(l: string, out: (line: string) => void): void {
 
 export function uninstall(ws: Workspace, out: (line: string) => void = console.log): number {
   requireMac();
-  for (const name of JOB_NAMES) remove(label(ws, name), out);
+  for (const l of new Set([...knownLabels(ws), ...jobs(ws).map((j) => j.label)])) remove(l, out);
   return 0;
 }
 
@@ -212,7 +228,7 @@ export function jobStates(ws: Workspace): { jobs: JobState[]; unwanted: string[]
       const how = !existsSync(dest) ? "no" : readFileSync(dest, "utf8") === plist(ws, job) ? "current" : "stale";
       return { job, installed: how, loaded: list?.get(job.label) };
     }),
-    unwanted: JOB_NAMES.filter((n) => !want.some((j) => j.name === n)).map((n) => label(ws, n)).filter((l) => existsSync(installed(l))),
+    unwanted: knownLabels(ws).filter((l) => !want.some((j) => j.label === l) && existsSync(installed(l))),
     listFailed: list === null,
   };
 }
