@@ -30,45 +30,96 @@ function render(d){
   // mouse is down on it or a selection sits in it, and whenever nothing in it changed.
   const list = document.getElementById('list'), sel = getSelection();
   if(pressing || (!sel.isCollapsed && list.contains(sel.anchorNode))) return;
-  const html = d.messages.length ? d.messages.map(m => {
-    const mine = m.from === 'human';
-    const slot = d.lead_avatar
-      ? `<div class="slot">${mine ? `<span class="av human-av" aria-hidden="true">${esc(cap(d.human).charAt(0))}</span>` : face(d.lead_avatar, 'm', lead)}</div>`
-      : '';
-    const imgs = m.images || (m.image ? [m.image] : []);
-    // Files sent with `factory say --file`: images join the screenshots, videos play in place, and
-    // anything else is a download link under its own name.
-    const files = m.files || [];
-    const kindOf = f => IMAGE_EXT.test(f.file) ? 'image' : VIDEO_EXT.test(f.file) ? 'video' : 'file';
-    const shot = (f, alt) => `<div class="shot"><a href="/attachments/${esc(f)}" target="_blank" rel="noopener" data-lightbox="/attachments/${esc(f)}"><img src="/attachments/${esc(f)}" alt="${esc(alt)}" loading="lazy"></a></div>`;
-    const pics = [...imgs.map(f => shot(f, 'screenshot')), ...files.filter(f => kindOf(f) === 'image').map(f => shot(f.file, f.name))];
-    const shots = pics.length ? `<div class="shots">${pics.join('')}</div>` : '';
-    const videos = files.filter(f => kindOf(f) === 'video')
-      // #t=0.1 makes the browser paint the first frame instead of an empty box until play.
-      .map(f => `<div class="video"><video controls preload="metadata" src="/attachments/${esc(f.file)}#t=0.1" title="${esc(f.name)}"></video></div>`).join('');
-    const others = files.filter(f => kindOf(f) === 'file');
-    const downloads = others.length
-      ? `<div class="files">${others.map(f => `<a class="file" href="/attachments/${esc(f.file)}" download="${esc(f.name)}"><span class="fname">${esc(f.name)}</span><span class="fsize">${esc(bytes(f.size))}</span></a>`).join('')}</div>`
-      : '';
-    const rcptMark = m.receipt === 'seen' ? '&#10003;&#10003; ' : m.receipt === 'delivered' ? '&#10003; ' : '';
-    return `
-    <div class="msg ${mine ? 'human' : esc(m.kind || 'note')} ${slot ? 'chat' : ''}"${m.qid ? ` id="q-${esc(m.qid)}"` : ''}>${slot}<div class="main">
-      <div class="who">
-        <span class="name">${esc(mine ? d.human : lead)}</span>
-        ${mine ? '' : `<span class="kind">${esc(m.kind || 'note')}</span>`}
-        ${m.ticket ? `<span class="tk">${esc(m.ticket)}</span>` : ''}
-        ${m.receipt ? `<span class="rcpt ${esc(m.receipt)}">${rcptMark}${esc(m.receipt)}</span>` : ''}
-        <span class="when">${esc(when(m.age_min))}</span>
-      </div>
-      ${m.text ? `<div class="body">${md(m.text)}</div>` : ''}
-      ${shots}${videos}${downloads}
-      ${m.link ? `<div class="link"><a href="${esc(m.link)}" target="_blank" rel="noopener">${esc(m.link)} &#8599;</a></div>` : ''}
-    </div></div>`;
-  }).join('') : `<div class="none">${FESTIVE ? 'No messages yet. The sleigh is still loading.' : 'No messages yet.'}</div>`;
-  if(html !== lastList){ list.innerHTML = html; lastList = html; }
+  const seen = new Map();
+  const items = d.messages.map(m => {
+    // A message keeps its key from poll to poll, so its node, and a video playing in it, stays.
+    const base = m.id || `${m.t}|${m.kind}`, n = seen.get(base) || 0;
+    seen.set(base, n + 1);
+    return { key: n ? `${base}#${n}` : base, html: messageHtml(d, lead, m) };
+  });
+  // An empty thread differs from the skeleton the page starts with, so it is drawn too.
+  const html = items.length ? items.map(i => i.html).join('') : 'none';
+  if(html !== lastList){ patchList(list, items); lastList = html; }
   festiveCheer(d.messages);
   renderQueue(d);
   markSeen(d);
+}
+
+function messageHtml(d, lead, m){
+  const mine = m.from === 'human';
+  const slot = d.lead_avatar
+    ? `<div class="slot">${mine ? `<span class="av human-av" aria-hidden="true">${esc(cap(d.human).charAt(0))}</span>` : face(d.lead_avatar, 'm', lead)}</div>`
+    : '';
+  const imgs = m.images || (m.image ? [m.image] : []);
+  // Files sent with `factory say --file`: images join the screenshots, videos play in place, and
+  // anything else is a download link under its own name.
+  const files = m.files || [];
+  const kindOf = f => IMAGE_EXT.test(f.file) ? 'image' : VIDEO_EXT.test(f.file) ? 'video' : 'file';
+  const shot = (f, alt) => `<div class="shot"><a href="/attachments/${esc(f)}" target="_blank" rel="noopener" data-lightbox="/attachments/${esc(f)}"><img src="/attachments/${esc(f)}" alt="${esc(alt)}" loading="lazy"></a></div>`;
+  const pics = [...imgs.map(f => shot(f, 'screenshot')), ...files.filter(f => kindOf(f) === 'image').map(f => shot(f.file, f.name))];
+  const shots = pics.length ? `<div class="shots">${pics.join('')}</div>` : '';
+  const videos = files.filter(f => kindOf(f) === 'video')
+    // #t=0.1 makes the browser paint the first frame instead of an empty box until play.
+    .map(f => `<div class="video"><video controls preload="metadata" src="/attachments/${esc(f.file)}#t=0.1" title="${esc(f.name)}"></video></div>`).join('');
+  const others = files.filter(f => kindOf(f) === 'file');
+  const downloads = others.length
+    ? `<div class="files">${others.map(f => `<a class="file" href="/attachments/${esc(f.file)}" download="${esc(f.name)}"><span class="fname">${esc(f.name)}</span><span class="fsize">${esc(bytes(f.size))}</span></a>`).join('')}</div>`
+    : '';
+  const rcptMark = m.receipt === 'seen' ? '&#10003;&#10003; ' : m.receipt === 'delivered' ? '&#10003; ' : '';
+  return `
+  <div class="msg ${mine ? 'human' : esc(m.kind || 'note')} ${slot ? 'chat' : ''}"${m.qid ? ` id="q-${esc(m.qid)}"` : ''}>${slot}<div class="main">
+    <div class="who">
+      <span class="name">${esc(mine ? d.human : lead)}</span>
+      ${mine ? '' : `<span class="kind">${esc(m.kind || 'note')}</span>`}
+      ${m.ticket ? `<span class="tk">${esc(m.ticket)}</span>` : ''}
+      ${m.receipt ? `<span class="rcpt ${esc(m.receipt)}">${rcptMark}${esc(m.receipt)}</span>` : ''}
+      <span class="when">${esc(when(m.age_min))}</span>
+    </div>
+    ${m.text ? `<div class="body">${md(m.text)}</div>` : ''}
+    ${shots}${videos}${downloads}
+    ${m.link ? `<div class="link"><a href="${esc(m.link)}" target="_blank" rel="noopener">${esc(m.link)} &#8599;</a></div>` : ''}
+  </div></div>`;
+}
+
+// The poll answers every two seconds, and a message's age and receipt change while it is on the
+// page. Replacing the whole list each time restarted every video and reloaded every picture, so a
+// message whose node is already here is changed in place, only where it differs, and a new message
+// is inserted beside the others without touching them.
+function patchList(list, items){
+  if(!items.length){
+    list.innerHTML = `<div class="none">${FESTIVE ? 'No messages yet. The sleigh is still loading.' : 'No messages yet.'}</div>`;
+    return;
+  }
+  const have = new Map();
+  for(const el of [...list.children]){
+    if(el.dataset.key) have.set(el.dataset.key, el); else el.remove();
+  }
+  const t = document.createElement('template');
+  items.forEach((it, i) => {
+    t.innerHTML = it.html.trim();
+    const fresh = t.content.firstElementChild;
+    fresh.dataset.key = it.key;
+    let el = have.get(it.key);
+    if(el){ morph(el, fresh); have.delete(it.key); }
+    else el = fresh;
+    if(list.children[i] !== el) list.insertBefore(el, list.children[i] || null);
+  });
+  for(const el of have.values()) el.remove();
+}
+
+// Makes `a` look like `b` by changing only what differs. A video or picture with the same src is
+// left as it is, attributes too, since the viewer's own choices, such as Loop on a video, are
+// attributes: so it keeps playing, keeps its position and keeps what the viewer set.
+function morph(a, b){
+  if(a.nodeType !== b.nodeType || a.nodeName !== b.nodeName){ a.replaceWith(b); return; }
+  if(a.nodeType !== 1){ if(a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }
+  if((a.nodeName === 'VIDEO' || a.nodeName === 'IMG') && a.getAttribute('src') === b.getAttribute('src')) return;
+  if(a.isEqualNode(b)) return;
+  for(const {name} of [...a.attributes]) if(!b.hasAttribute(name)) a.removeAttribute(name);
+  for(const {name, value} of [...b.attributes]) if(a.getAttribute(name) !== value) a.setAttribute(name, value);
+  const ac = [...a.childNodes], bc = [...b.childNodes];
+  bc.forEach((c, i) => { if(i < ac.length) morph(ac[i], c); else a.appendChild(c); });
+  for(let i = bc.length; i < ac.length; i++) ac[i].remove();
 }
 
 // Waiting questions and decisions, oldest first, in a collapsible panel.
