@@ -53,6 +53,7 @@ import { failure } from "./failures.js";
 import { runQueue } from "./watchers/queue.js";
 import { runRound } from "./watchers/round.js";
 import { runReviews } from "./watchers/reviews.js";
+import { runScript, scriptWatcher } from "./watchers/script.js";
 import { openWorkspace, resolveWorkspace, type Workspace } from "./workspace.js";
 import { git, worktreePath } from "./worktree.js";
 
@@ -209,6 +210,8 @@ usage: factory [--workspace <dir>] <command> [options]
   watch round [--facts]           the round once: facts gathered here, and a note to the lead with
                                   the lines that need it, each told once a day at most.
                                   --facts prints the facts and tells nobody.
+  watch <name>                    a [[watchers.scripts]] watcher once: its command, no model, and
+                                  what it prints left for the lead as a note.
   schedule render|install|uninstall|status
                                   the launchd jobs from [watchers]: render them into
                                   logs/run/launchd/, load or unload them for this user, or show
@@ -1161,10 +1164,14 @@ function cmdDemo(ws: Workspace, argv: string[]): number | void {
 function cmdWatch(ws: Workspace, argv: string[]): number {
   const { v, p } = args("watch", argv, { facts: { type: "boolean" } }, [1, 1]);
   const job = p[0] as string;
-  if (job !== "queue" && job !== "round" && job !== "reviews") throw new UsageError(`watch: ${pyRepr(job)} is not a watcher; watchers are queue, reviews, round`);
+  const script = scriptWatcher(ws, job);
+  if (job !== "queue" && job !== "round" && job !== "reviews" && !script) {
+    const own = ws.config.watchers.scripts.map((s) => s.name);
+    throw new UsageError(`watch: ${pyRepr(job)} is not a watcher; watchers are queue, reviews, round${own.length ? `, and from [[watchers.scripts]] ${own.join(", ")}` : ""}`);
+  }
   if (v.facts && job !== "round") throw new UsageError("watch: --facts is for the round");
   try {
-    return job === "queue" ? runQueue(ws) : job === "reviews" ? runReviews(ws) : runRound(ws, { factsOnly: !!v.facts });
+    return script ? runScript(ws, script) : job === "queue" ? runQueue(ws) : job === "reviews" ? runReviews(ws) : runRound(ws, { factsOnly: !!v.facts });
   } catch (e) {
     if (e instanceof FactoryError && !v.facts) failure(ws, `${job} FAILED: ${e.message.split("\n")[0]}`);
     throw e;

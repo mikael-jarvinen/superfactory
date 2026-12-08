@@ -13,8 +13,9 @@ import type { Workspace } from "../workspace.js";
 import { die, run, type RunResult } from "../util.js";
 
 export type Job = "queue" | "round";
-// The scheduled watchers, the two with a model and the review watcher without one.
-export type Watcher = Job | "reviews";
+// The scheduled watchers, the two with a model and the review watcher without one, and by name the
+// workspace's own script watchers ([[watchers.scripts]]).
+export type Watcher = Job | "reviews" | (string & {});
 
 // prompts/<job>.md in the workspace. {lead} and {human} are filled in, in one pass.
 export const promptPath = (ws: Workspace, job: Job) => join(ws.dir, "prompts", `${job}.md`);
@@ -31,14 +32,14 @@ export function loadPrompt(ws: Workspace, job: Job, vars: Record<string, string>
   return text.replace(/\{(\w+)\}/g, (m, k: string) => all[k] ?? m).trimEnd();
 }
 
-const LOG_MAX = { queue: 5_000_000, round: 5_000_000, reviews: 2_000_000 };
+const LOG_MAX: Record<string, number> = { queue: 5_000_000, round: 5_000_000, reviews: 2_000_000 };
 
 // logs/<job>.log, rolled to .1 past its size, with a header for this run.
 export function openLog(ws: Workspace, job: Watcher): string {
   mkdirSync(ws.logsDir, { recursive: true });
   const p = join(ws.logsDir, `${job}.log`);
   try {
-    if (statSync(p).size > LOG_MAX[job]) renameSync(p, p + ".1");
+    if (statSync(p).size > (LOG_MAX[job] ?? 2_000_000)) renameSync(p, p + ".1");
   } catch {
     // no log yet
   }

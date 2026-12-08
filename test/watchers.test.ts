@@ -1199,3 +1199,35 @@ test("the round reads check-runs once more after the Mac slept, and says not rea
   assert.equal(asked(), 1, "no second read without a sleep");
   assert.match(notes().join("\n"), /CI on PRs in review: WEB-3: acme\/web#3 CANNOT read check-runs at 1111111/);
 });
+
+// A watcher of the workspace's own: what its command prints is one note for the lead, nothing
+// printed is no note, and a failing run is a failure line and no note.
+test("factory watch <name> runs a [[watchers.scripts]] command and leaves what it prints for the lead", () => {
+  const dir = tempWorkspace(TOML + '\n[[watchers.scripts]]\nname = "jobs"\ncommand = ["sh", "scripts/jobs.sh"]\n');
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "scripts"));
+  const script = (body: string) => writeFileSync(join(dir, "scripts", "jobs.sh"), body);
+  const notes = () => existsSync(join(dir, "state", "lead-notes.jsonl")) ? readFileSync(join(dir, "state", "lead-notes.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l).text as string) : [];
+
+  script('[ "$PWD" = "$FACTORY_WORKSPACE" ] || exit 3\necho "new job j-1: classic, 3 shots"\n');
+  let r = factory(dir, ["watch", "jobs"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(notes(), ["[jobs watcher]\nnew job j-1: classic, 3 shots"]);
+  assert.ok(existsSync(join(dir, "logs", "jobs.heartbeat")));
+
+  script("exit 0\n");
+  r = factory(dir, ["watch", "jobs"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(notes().length, 1, "nothing printed, no note");
+
+  script('echo "half a line"\necho "cannot read the queue" >&2\nexit 2\n');
+  r = factory(dir, ["watch", "jobs"]);
+  assert.equal(r.status, 1);
+  assert.equal(notes().length, 1, "a failed run leaves no note");
+  assert.match(readFileSync(join(dir, "logs", "watcher-failures.log"), "utf8"), /jobs FAILED: sh scripts\/jobs.sh exited 2/);
+  assert.match(readFileSync(join(dir, "logs", "jobs.log"), "utf8"), /cannot read the queue/);
+
+  r = factory(dir, ["watch", "nope"]);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /not a watcher; watchers are queue, reviews, round, and from \[\[watchers.scripts\]\] jobs/);
+});
