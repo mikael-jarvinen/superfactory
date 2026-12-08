@@ -181,6 +181,33 @@ async function messagesPage(data: object) {
   return { s, w, doc: w.document, settle };
 }
 
+// The poll answers every two seconds with ages and receipts that change, and new messages. A message
+// already on the page keeps its nodes, so a video playing in it is never replaced and never restarts.
+test("the message page: a poll keeps a message's video and pictures, and adds a new message beside them", async () => {
+  const clip = { file: "a1b2.mp4", name: "demo.mp4", size: 2048 };
+  const older = { t: T(1), id: "m-old", kind: "ready", text: "the demo", ticket: "LOCAL-demo", from: "lead", age_min: 5, files: [clip], images: ["shot.png"] };
+  const base = { at: "12:00", human: "Alex", lead: "niilo", lead_avatar: null, status: "idle", seen: null, queue: [] };
+  const { s, doc, w } = await messagesPage({ ...base, messages: [older] });
+  const video = doc.querySelector("video")!, img = doc.querySelector(".shot img")!;
+  assert.ok(video && img);
+  video.setAttribute("loop", ""); // what the viewer's Loop sets
+
+  s.data = { ...base, messages: [{ t: T(2), kind: "note", text: "a new one", ticket: null, from: "lead", age_min: 0 }, { ...older, age_min: 6 }] };
+  await w.eval("tick()");
+  const msgs = [...doc.querySelectorAll("#list > .msg")];
+  assert.equal(msgs.length, 2);
+  assert.match(msgs[0]!.textContent!, /a new one/, "the new message is on top");
+  assert.equal(msgs[1]!.querySelector(".when")!.textContent, "6m ago", "the age moved on");
+  assert.equal(doc.querySelector("video"), video, "the same video element, so it keeps playing");
+  assert.ok(video.hasAttribute("loop"), "and it keeps what the viewer set on it");
+  assert.equal(doc.querySelector(".shot img"), img, "the same picture, not loaded again");
+
+  s.data = { ...base, messages: [] };
+  await w.eval("tick()");
+  assert.equal(doc.querySelectorAll("#list > .msg").length, 0);
+  assert.match(doc.getElementById("list")!.textContent!, /No messages yet/);
+});
+
 // A card as GET /api/messages serves it: one posted question, or only a blocked note.
 const card = (id: string, text: string, o: { in_thread?: boolean; ticket?: string | null; unposted?: boolean } = {}) => o.unposted
   ? { id, ids: [id], ticket: o.ticket ?? null, kinds: ["blocked"], at: T(1), last: T(1), age_min: 5, questions: [], blocked: { id, at: T(1), note: text }, unposted: true }
