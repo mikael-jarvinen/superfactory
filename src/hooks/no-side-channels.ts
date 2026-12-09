@@ -6,8 +6,9 @@
 // Slack is read-only, and only for the lead and the assistants. The guard keeps agents from sending
 // messages on their own, not from reading. So the reads below pass for those two roles, by exact
 // name: an allow-list, so a tool the connector adds later is refused until someone names it here.
-// Every other Slack tool, posting above all, is refused for every role, and builders, reviewers and
-// designers get no Slack at all.
+// One write passes, for the assistants only: the file upload a screenshot job uses to post its PNGs
+// into the job's own thread (the screenshot-job skill). Every other Slack tool, posting above all,
+// is refused for every role, and builders, reviewers and designers get no Slack at all.
 import { parseArgs } from "node:util";
 import type { HookResult } from "../settings.js";
 import { capitalize } from "../util.js";
@@ -21,6 +22,8 @@ export const SLACK_READS: ReadonlySet<string> = new Set([
   "slack_read_list", "slack_read_list_comments", "slack_search_emojis",
 ]);
 const READERS: ReadonlySet<string> = new Set(["lead", "assistant"]);
+// The file upload, in its two steps; slack_send_message and every other write stay refused.
+export const SLACK_ASSISTANT_UPLOADS: ReadonlySet<string> = new Set(["slack_get_file_upload_url", "slack_complete_file_upload"]);
 
 export function hook(argv: string[], input = ""): HookResult {
   const lead = leadArg(argv);
@@ -35,9 +38,12 @@ export function hook(argv: string[], input = ""): HookResult {
   if (tool.startsWith(SLACK)) {
     const name = tool.slice(SLACK.length);
     if (typeof role === "string" && READERS.has(role) && SLACK_READS.has(name)) return { code: 0 };
+    if (role === "assistant" && SLACK_ASSISTANT_UPLOADS.has(name)) return { code: 0 };
     const why = SLACK_READS.has(name)
       ? `Slack reads are for ${capitalize(lead)} and the assistants only`
-      : "Slack is read-only: no agent posts, reacts, creates or edits there";
+      : SLACK_ASSISTANT_UPLOADS.has(name)
+        ? "Slack file uploads are for the assistants' screenshot jobs only"
+        : "Slack is read-only: no agent posts, reacts, creates or edits there, except an assistant's screenshot upload";
     return { code: 2, stderr: `not your channel: ${why}. Report to ${lead} with SendMessage instead.\n` };
   }
   return {

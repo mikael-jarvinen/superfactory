@@ -274,9 +274,9 @@ test("marked-comments refuses valid JSON that is not an object envelope", () => 
 });
 
 // No agent sends messages on its own, but it can read: Slack reads pass for the lead and the
-// assistants, by an exact list; every other Slack tool is refused for every role, and builders get
-// no Slack at all.
-test("Slack: the lead and assistants may read, nobody may write, and an unlisted tool is refused", () => {
+// assistants, by an exact list; an assistant may also upload a file (a screenshot job's PNGs); every
+// other Slack tool is refused for every role, and builders get no Slack at all.
+test("Slack: the lead and assistants may read, only assistants may upload a file, nobody may post, and an unlisted tool is refused", () => {
   const dir = tempWorkspace(TOML.replace("[tracker]", `[[agents]]
 name = "val"
 role = "assistant"
@@ -305,6 +305,23 @@ settings = "lead"
   for (const tool of ["slack_send_message", "slack_add_reaction", "slack_create_conversation"]) {
     const r = call("ada", tool);
     assert.equal(r.status, 2, tool);
+    assert.match(r.stderr, /Slack is read-only: no agent posts, reacts, creates or edits there/, tool);
+  }
+  // an assistant may upload a file, in its two steps; the lead and a builder may not
+  for (const tool of ["slack_get_file_upload_url", "slack_complete_file_upload"]) {
+    assert.equal(call("val", tool).status, 0, `assistant: ${tool}`);
+    for (const agent of ["ada", "bea"]) {
+      const r = call(agent, tool);
+      assert.equal(r.status, 2, `${agent}: ${tool}`);
+      assert.match(r.stderr, /Slack file uploads are for the assistants' screenshot jobs only/, `${agent}: ${tool}`);
+    }
+  }
+  // every other write stays refused for an assistant, posting above all
+  for (const tool of ["slack_send_message", "slack_send_message_draft", "slack_schedule_message", "slack_add_reaction",
+    "slack_create_conversation", "slack_create_canvas", "slack_update_canvas", "slack_create_list", "slack_add_list_record",
+    "slack_update_list_record", "slack_add_list_comment"]) {
+    const r = call("val", tool);
+    assert.equal(r.status, 2, `assistant: ${tool}`);
     assert.match(r.stderr, /Slack is read-only: no agent posts, reacts, creates or edits there/, tool);
   }
   // a tool the connector adds later is refused until it is named
