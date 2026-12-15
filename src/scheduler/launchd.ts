@@ -27,6 +27,8 @@ export const JOB_NAMES = ["queue", "reviews", "round", "up"] as const;
 // The factory's own jobs, or a [[watchers.scripts]] watcher by its name.
 export type JobName = (typeof JOB_NAMES)[number] | (string & {});
 
+export const UNSCHEDULED = "[watchers] scheduled is false";
+
 export interface Calendar {
   Hour?: number;
   Minute: number;
@@ -58,6 +60,7 @@ const UP_AT: Calendar[] = [{ Minute: 3 }, { Minute: 33 }];
 
 export function jobs(ws: Workspace): Job[] {
   const w = ws.config.watchers;
+  if (!w.scheduled) return [];
   const base = [process.execPath, CLI, "--workspace", ws.dir];
   const out: Job[] = [];
   if (trackerOf(ws).reads)
@@ -117,6 +120,11 @@ ${vars}
 </plist>
 `;
 }
+
+// A plist without what it took from the environment of whoever installed it: the same job, installed
+// from another shell, reads the same.
+const ENV_LINES = /^\s*<key>(?:PATH|CLAUDE_BIN|GH_BIN)<\/key><string>.*<\/string>\n/gm;
+export const sameJob = (a: string, b: string) => a.replace(ENV_LINES, "") === b.replace(ENV_LINES, "");
 
 export const renderDir = (ws: Workspace) => join(ws.runDir, "launchd");
 
@@ -192,6 +200,7 @@ export function install(ws: Workspace, out: (line: string) => void = console.log
   }
   // A job config no longer asks for, such as the queue watcher after the tracker went to none.
   const labels = new Set(rendered.map((r) => r.job.label));
+  if (!rendered.length) out(`nothing to install: ${UNSCHEDULED}`);
   for (const l of knownLabels(ws).filter((l) => !labels.has(l))) remove(l, out);
   return rc;
 }
@@ -211,7 +220,7 @@ export function uninstall(ws: Workspace, out: (line: string) => void = console.l
 
 export interface JobState {
   job: Job;
-  // "stale" is installed but not what config renders now.
+  // "stale" is installed but not what config renders now, whoever's environment it was installed from.
   installed: "no" | "stale" | "current";
   loaded?: { pid: string; status: string };
 }
@@ -225,7 +234,7 @@ export function jobStates(ws: Workspace): { jobs: JobState[]; unwanted: string[]
   return {
     jobs: want.map((job) => {
       const dest = installed(job.label);
-      const how = !existsSync(dest) ? "no" : readFileSync(dest, "utf8") === plist(ws, job) ? "current" : "stale";
+      const how = !existsSync(dest) ? "no" : sameJob(readFileSync(dest, "utf8"), plist(ws, job)) ? "current" : "stale";
       return { job, installed: how, loaded: list?.get(job.label) };
     }),
     unwanted: knownLabels(ws).filter((l) => !want.some((j) => j.label === l) && existsSync(installed(l))),
@@ -235,6 +244,7 @@ export function jobStates(ws: Workspace): { jobs: JobState[]; unwanted: string[]
 
 export function status(ws: Workspace, out: (line: string) => void = console.log): number {
   const s = jobStates(ws);
+  if (!s.jobs.length) out(`  no jobs: ${UNSCHEDULED}`);
   let rc = 0;
   for (const { job, installed: how, loaded: row } of s.jobs) {
     const said = how === "no" ? "NOT INSTALLED" : how === "stale" ? "installed, but not what config renders now (install again)" : "installed";
@@ -262,11 +272,13 @@ export function loaded(ws: Workspace): string[] {
 export function checks(ws: Workspace): Check[] {
   const s = jobStates(ws);
   const fix = "factory schedule install";
+  if (!s.jobs.length && !s.unwanted.length) return [{ status: "ok", what: `no scheduled jobs: ${UNSCHEDULED}` }];
   if (s.listFailed) return [{ status: "missing", what: "launchctl list, to see the watchers' jobs", fix: "run it by hand and read its error" }];
   const out: Check[] = s.jobs.map(({ job, installed, loaded }) =>
     installed === "no" ? { status: "missing", what: `launchd job ${job.label} installed`, fix }
-    : installed === "stale" ? { status: "missing", what: `launchd job ${job.label} as config renders it now`, fix }
     : !loaded ? { status: "missing", what: `launchd job ${job.label} loaded`, fix }
+    // it runs, so a difference is worth a word and no more
+    : installed === "stale" ? { status: "ok", what: `launchd job ${job.label} loaded, though not as config renders it now; ${fix} updates it` }
     : { status: "ok", what: `launchd job ${job.label} loaded` });
   for (const l of s.unwanted) out.push({ status: "missing", what: `launchd job ${l} removed, since config no longer runs it`, fix });
   return out;

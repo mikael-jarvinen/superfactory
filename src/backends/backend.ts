@@ -48,8 +48,9 @@ export interface AgentBackend extends BackendCapabilities {
   // The session's id, or "?", once something that outlives the caller holds the session.
   start(req: StartRequest, appendixPath: string | null): string;
   stop(id: string, remove: boolean): void;
-  // Where to look when a start does not come up, for the error that says so.
-  logsHint(id: string): string;
+  // Why a start did not come up, as whole sentences for the error that says so: the CLI's own reason
+  // when the session was on this machine (`here`) and left one, else where to look.
+  whyNot(id: string, here: boolean): string;
 
   // sessions() throws ListingTimedOut on a hang; sessionsAsync() resolves to [] on any failure.
   sessions(includeDone?: boolean): Session[];

@@ -8,7 +8,7 @@ import { lead } from "./fleet.js";
 import { POLICIES, type Policy, TMP_ROOTS } from "./hooks/guard.js";
 import { WAKE_HOOK_TIMEOUT_S } from "./hooks/wake.js";
 import type { Workspace } from "./workspace.js";
-import { die } from "./util.js";
+import { die, realpathLoose } from "./util.js";
 
 // wake is in every session's settings whatever the template says, so it is never listed in one.
 export const HOOKS = ["guard", "status", "no-dialogs", "no-side-channels", "marked-comments", "wake", "appendix"] as const;
@@ -89,17 +89,18 @@ const DIALOGS = "EnterPlanMode|ExitPlanMode|AskUserQuestion";
 const CHAT = "mcp__claude_ai_Slack__.*";
 // Every MCP tool: the hook picks the GitHub comment tools itself (MCP_COMMENT_TOOLS, any case).
 const COMMENT_TOOLS = "Bash|mcp__.*";
-// The tracker's write tools, by tracker kind. Reads stay open to everyone. Jira comes through the
+// The tracker's write tools, refused for every role but the one that moves tickets. Whatever
+// [tracker] kind is: a session has the connectors of the human's own account, so a workspace with no
+// tracker, or a local one, can still reach their Jira. Reads stay open to everyone. Jira comes through the
 // "claude.ai Atlassian MCP" connector (mcp__claude_ai_Atlassian_MCP__*), whose execute-family tools
 // run any discovered operation; the older "claude.ai Atlassian" connector's names stay covered in
 // case it comes back.
-const TRACKER_WRITES: Record<string, string> = {
-  jira: "mcp__claude_ai_Atlassian(_MCP)?__(" +
+const TRACKER_WRITES =
+  "mcp__claude_ai_Atlassian(_MCP)?__(" +
     "transitionJiraIssue|editJiraIssue|createJiraIssue|addOrEditJiraIssueComment|createConfluenceContent|updateConfluenceContent|" +
     "executeWrite|executeDestructive|addGraphContext|" +
     "addCommentToJiraIssue|addWorklogToJiraIssue|createIssueLink|createConfluencePage|updateConfluencePage|" +
-    "createConfluenceFooterComment|createConfluenceInlineComment)",
-};
+    "createConfluenceFooterComment|createConfluenceInlineComment)";
 const STATUS_EVENTS = ["UserPromptSubmit", "Stop", "SessionStart", "PreCompact", "SessionEnd"];
 
 // macOS roots nobody's work lives under. Home and the workspace's own trees are added per render.
@@ -194,6 +195,10 @@ export function renderSettings(ws: Workspace, s: SessionSettings, messageTool: s
     deny.push(...editDenyRules(editDenyRoots(ws), work));
     allow.unshift(...TMP_ROOTS.map((p) => `Edit(/${p}/**)`), ...(work ? [`Edit(/${work}/**)`] : []));
   }
+  // The lead moves records with `factory state`, which checks each move, never by editing the files. By
+  // role, as other roles may use the lead's template. A link to the directory is covered too: Claude
+  // Code checks a rule against the path a link leads to.
+  if (s.role === "lead") deny.push(...new Set([ws.stateDir, realpathLoose(ws.stateDir)].map((p) => `Edit(/${p}/**)`)));
   if (deny.length) perms.deny = deny;
   else delete perms.deny;
   if (allow.length) perms.allow = allow;
@@ -232,8 +237,7 @@ export function renderSettings(ws: Workspace, s: SessionSettings, messageTool: s
     } else if (h === "no-side-channels") {
       // the role decides whether a Slack read passes (hooks/no-side-channels.ts)
       add("PreToolUse", CHAT, ["hook", "no-side-channels", "--lead", leadName, "--role", s.role], 5);
-      const writes = TRACKER_WRITES[ws.config.tracker.kind];
-      if (writes && !t.trackerWrites) add("PreToolUse", writes, ["hook", "no-side-channels", "--lead", leadName], 5);
+      if (!t.trackerWrites) add("PreToolUse", TRACKER_WRITES, ["hook", "no-side-channels", "--lead", leadName], 5);
     } else {
       // The inbox is the lead's, so only the lead's stop is held for it.
       const args = ["--workspace", ws.dir, "hook", "status", "--agent", s.name, ...(s.role === "lead" ? ["--inbox"] : [])];

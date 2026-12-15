@@ -96,8 +96,13 @@ board's port, the scheduled jobs, and the demo tools when you use demos. Each st
 `doctor` lines follow, under the stack's name. The doctor only reads. It never installs or starts
 anything. Fix each MISSING line as it says, and run it again until it exits 0.
 
+Where agents run under Claude Code, the doctor uses its login for one word from the smallest model, a
+small fraction of a cent, because a stored login can have expired. It also asks `claude` whether it
+knows every flag the factory starts sessions with.
+
 The scheduled jobs are among the checks. Their fix is `factory schedule install`, which refuses
-while a prompt they need is missing.
+while a prompt they need is missing. If you don't want any, set `scheduled = false` under
+`[watchers]`.
 
 ## Start
 

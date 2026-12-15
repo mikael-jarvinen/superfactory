@@ -186,7 +186,8 @@ export interface Config {
   // colleagueReview: false where nobody reviews as a colleague. your-review then goes straight to
   // done, and colleague-review is no column, no transition and no tracker status.
   gate: { proseRemark?: number; reviewBot?: string; colleagueReview: boolean };
-  watchers: { queueEveryMinutes?: number; reviewsEveryMinutes?: number; roundMinute?: number; model?: string; facts: FactsFile[]; scripts: ScriptWatcher[] };
+  // scheduled: false where nobody wants the jobs run on a schedule: none is installed or asked for
+  watchers: { scheduled: boolean; queueEveryMinutes?: number; reviewsEveryMinutes?: number; roundMinute?: number; model?: string; facts: FactsFile[]; scripts: ScriptWatcher[] };
   worktree: { toolWritten: string[] };
 }
 
@@ -772,6 +773,7 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
 
   const w = reader(problems, "watchers", top.table("watchers") ?? {});
   const watchers = {
+    scheduled: w.bool("scheduled") ?? true,
     queueEveryMinutes: w.int("queue_every_minutes", false, 1),
     reviewsEveryMinutes: w.int("reviews_every_minutes", false, 0),
     roundMinute: w.int("round_minute", false, 0, 59),
