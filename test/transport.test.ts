@@ -96,7 +96,7 @@ echo "backgrounded · abc123 · rae"
 `);
   const r = factory(dir, ["review"]);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(readFileSync(join(dir, "appendix"), "utf8"), "<!-- briefs/rae.md -->\nrae's brief\n");
+  assert.match(readFileSync(join(dir, "appendix"), "utf8"), /^<!-- factory\.toml -->\n# This workspace\n[\s\S]*\n\n<!-- briefs\/rae\.md -->\nrae's brief\n$/);
 });
 
 test("on Linux every local claude call, each listing included, runs through systemd-run in a scope under agents.slice", { skip: process.platform !== "linux" }, async () => {

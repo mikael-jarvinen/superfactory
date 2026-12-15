@@ -88,6 +88,7 @@ test("the queue heartbeat is written only on evidence that the tracker was read"
   assert.equal(flag(reader.args, "--allowedTools"), `ToolSearch,${SEARCH},mcp__claude_ai_Atlassian_MCP__getJiraIssue`, "the reader runs no commands and messages nobody");
   assert.ok(reader.prompt.includes("You are the queue watcher") && reader.prompt.includes("cloudId example.atlassian.net") && reader.prompt.includes(JQL));
   assert.ok(!reader.prompt.includes("{lead}"), "placeholders are filled in");
+  assert.match(readFileSync(flag(reader.args, "--append-system-prompt-file") as string, "utf8"), /^The human you work for is Alex\./m, "it is told who the human is, as every session is");
 
   const cases: [string, { stdout?: string; status?: number }, number, string | null][] = [
     ["the sentinel", { stdout: "The search tool was not found.\n\nTRACKER-UNAVAILABLE\n" }, 0, null],

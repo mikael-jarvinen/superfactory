@@ -10,6 +10,7 @@ import { clearEnded } from "./stopped.js";
 import { withLock } from "./tickets/lock.js";
 import { type Transport, transportFor } from "./transport.js";
 import type { Workspace } from "./workspace.js";
+import { workspaceBlock } from "./workspace-block.js";
 import { capitalize, die } from "./util.js";
 
 export type Phase = "build" | undefined;
@@ -79,8 +80,9 @@ export function settingsFile(ws: Workspace, agent: Agent): string {
   });
 }
 
-export function buildAppendix(ws: Workspace, agent: Agent, repoDir: string | undefined): { text: string; labels: string[] } | null {
-  const parts: string[] = [];
+// The workspace block, then the agent's own files, which the labels name.
+export function buildAppendix(ws: Workspace, agent: Agent, repoDir: string | undefined): { text: string; labels: string[] } {
+  const parts: string[] = [workspaceBlock(ws, agent)];
   const labels: string[] = [];
   for (const item of agent.appendix) {
     let p = item;
@@ -101,11 +103,11 @@ export function buildAppendix(ws: Workspace, agent: Agent, repoDir: string | und
     labels.push(label);
     parts.push(`<!-- ${label} -->\n` + readFileSync(p, "utf8").trimEnd() + "\n");
   }
-  return parts.length ? { text: parts.join("\n\n"), labels } : null;
+  return { text: parts.join("\n\n"), labels };
 }
 
 // The appendix of a session that starts in its role's cwd, with no checkout: every role but a builder.
-export const roleAppendix = (ws: Workspace, agent: Agent): string | null => buildAppendix(ws, agent, undefined)?.text ?? null;
+export const roleAppendix = (ws: Workspace, agent: Agent): string => buildAppendix(ws, agent, undefined).text;
 
 const addDirs = (ws: Workspace, agent: Agent) =>
   (agent.addDirs ?? roleOf(ws, agent).addDirs).map((k) => ws.config.repos[k]!.path);

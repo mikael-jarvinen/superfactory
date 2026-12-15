@@ -5,6 +5,11 @@
 [human]
 name = "Alex"                             # the person the fleet works for; the board shows it
 # legacy_message_kind = "alex"            # an older kind for the human's messages, still read as theirs
+# start_own_stack = true                  # `factory up` also brings up the reserved slots, which run on
+#                                         # the human's own checkouts; off unless set
+# agents_may_change_checkouts = true      # builders and the lead are told they may update the human's
+#                                         # checkouts and reserved slots, stashing what is uncommitted
+#                                         # first; off unless set, and then every session is told not to
 
 [github]
 org = "acme"

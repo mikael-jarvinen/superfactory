@@ -3,8 +3,9 @@ import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { agentOrDie } from "../src/fleet.js";
-import { buildAppendix, buildingPrompt, launchArgs, roleOf } from "../src/launch.js";
+import { buildAppendix, buildingPrompt, launchArgs, roleAppendix, roleOf } from "../src/launch.js";
 import { openWorkspace } from "../src/workspace.js";
+import { workspaceBlock } from "../src/workspace-block.js";
 import { factory, TOML, tempDir, tempWorkspace } from "./helpers.js";
 
 const TOML_WITH_ROB = TOML.replace("[tracker]", `[[agents]]
@@ -56,9 +57,54 @@ test("appendix: workspace files labelled relative, repo: files inside the checko
   assert.throws(() => buildAppendix(ws, bea, checkout), /appendix file .*AGENTS.md is missing or empty/);
   writeFileSync(join(checkout, "AGENTS.md"), "<!-- prettier-ignore -->\nrepo rules");
   assert.deepEqual(buildAppendix(ws, bea, checkout), {
-    text: `<!-- briefs/app.md -->\nthe brief\n\n\n<!-- ${join(checkout, "AGENTS.md")} -->\n<!-- prettier-ignore -->\nrepo rules\n`,
+    text: `${workspaceBlock(ws, bea)}\n\n<!-- briefs/app.md -->\nthe brief\n\n\n<!-- ${join(checkout, "AGENTS.md")} -->\n<!-- prettier-ignore -->\nrepo rules\n`,
     labels: ["briefs/app.md", join(checkout, "AGENTS.md")],
   });
+});
+
+// A newcomer's instructions name nobody and no path, so every session learns both here.
+test("every session's appendix opens with the workspace block, and the checkouts setting decides its last paragraph", () => {
+  const open = (toml: string) => {
+    const dir = tempWorkspace(toml);
+    after(() => rmSync(dir, { recursive: true, force: true }));
+    return openWorkspace(dir, {});
+  };
+  const never = "Never change Alex's checkouts or Alex's own stacks. Read them, and work in a worktree of your own. A worktree made from a checkout is fine: every builder's is one.\n";
+  const off = open(TOML);
+  const bea = agentOrDie(off, "bea");
+  assert.equal(workspaceBlock(off, bea), `<!-- factory.toml -->
+# This workspace
+
+The human you work for is Alex. Where your instructions say "the human", they mean Alex. A dated quote in your instructions is from the person who wrote them, who may be someone else.
+
+The workspace is ${off.dir}.
+
+Alex's own checkouts, by the key your instructions use:
+
+- web: acme/web, at ${off.config.repos.web?.path}
+- api: acme/api, at ${off.config.repos.api?.path}
+
+Alex's own stacks are the reserved slots: app slot 0.
+
+${never}`);
+  for (const a of [...off.config.agents, { role: "watcher" } as const]) assert.ok(workspaceBlock(off, a).endsWith(never), a.role);
+  assert.equal(roleAppendix(off, agentOrDie(off, "rae")), workspaceBlock(off, bea), "an agent with no appendix of its own still gets it");
+
+  const on = open(TOML.replace('name = "Alex"', 'name = "Alex"\nagents_may_change_checkouts = true'));
+  for (const role of ["builder", "lead"] as const)
+    assert.match(workspaceBlock(on, { role }), /You may update Alex's checkouts and Alex's own stacks .* three conditions\. Stash .*git stash push -m "<TICKET>".*Report what was stashed.*Print no config or env value from them, the stash included\.\n$/, role);
+  for (const role of ["reviewer", "assistant", "designer", "watcher"] as const)
+    assert.ok(workspaceBlock(on, { role }).endsWith("are the reserved slots: app slot 0.\n"), `${role}: its own instructions decide`);
+
+  const noStack = open(TOML.replace("reserve = [0]\n", ""));
+  assert.doesNotMatch(workspaceBlock(noStack, bea), /stacks/);
+  assert.match(workspaceBlock(noStack, bea), /\nNever change Alex's checkouts\. Read them/);
+  const bare = { ...off, config: { ...off.config, repos: {}, stacks: {} } };
+  assert.ok(workspaceBlock(bare, bea).endsWith(`The workspace is ${off.dir}.\n`), "nothing of the human's to keep off");
+  // paths are one machine's: a session elsewhere is told which, and not where this workspace is
+  const far = workspaceBlock(off, { role: "reviewer", host: "far" });
+  assert.match(far, /- web: acme\/web, at \S+ on the factory's main machine\n/);
+  assert.doesNotMatch(far, /The workspace is/);
 });
 
 test("the READY prompt names the lead from config and keeps a LOCAL key off GitHub", () => {

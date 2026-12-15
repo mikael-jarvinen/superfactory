@@ -353,7 +353,7 @@ role = "${role}"`).replace("[tracker]", roles);
     assert.deepEqual(posts.map((q) => [q.url, q.body?.id ?? null, q.body?.remove ?? null]),
       [["/agents/rae/stop", "r1", true], ["/agents/rae/start", null, null], ["/agents/rae/stop", "r0", true]], `${role}: the live rae is replaced`);
     const start = d.requests().find((q) => q.url === "/agents/rae/start");
-    assert.equal(start?.body?.appendix, "<!-- briefs/rae.md -->\nrae's brief\n", `${role}: the start carries the brief`);
+    assert.match(String(start?.body?.appendix), /^<!-- factory\.toml -->\n# This workspace\n[\s\S]*\n\n<!-- briefs\/rae\.md -->\nrae's brief\n$/, `${role}: the start carries the workspace block and the brief`);
   }
 });
 

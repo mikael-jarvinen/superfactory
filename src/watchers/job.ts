@@ -8,8 +8,10 @@ import { claudeEnv, claudeScoped, scopeCheck } from "../scope.js";
 import { ghBin } from "../gate/github.js";
 import { claudeBackend } from "../backends/claude.js";
 import { parseRead } from "../tracker/read.js";
+import { appendixFile } from "../transport.js";
 import { iso } from "../failures.js";
 import type { Workspace } from "../workspace.js";
+import { workspaceBlock } from "../workspace-block.js";
 import { die, run, type RunResult } from "../util.js";
 
 export type Job = "queue" | "round";
@@ -65,14 +67,15 @@ export function heartbeatAge(ws: Workspace, name: Watcher): number | null {
 
 const TIMEOUT_S = { queue: 600, round: 900 };
 
-// A disposable session: no memory, low effort, the watcher settings, and only the tools the job
-// names pre-approved. The prompt goes on stdin.
+// A disposable session: no memory, low effort, the watcher settings, the workspace block every
+// session starts with, and only the tools the job names pre-approved. The prompt goes on stdin.
 export function claudeArgs(ws: Workspace, job: Job, tools: string[]): string[] {
   const w = ws.config.watchers;
   const model = w.model ?? "sonnet";
   const mode = watcherMode(ws);
   const settings = claudeBackend.installSettings(ws, { name: `watcher.${job}`, role: "watcher", template: "watcher", permissionMode: mode });
-  return ["-p", "--model", model, "--effort", "low", "--permission-mode", mode, "--settings", settings, "--allowedTools", tools.join(",")];
+  const block = appendixFile(ws.runDir, `watcher.${job}`, workspaceBlock(ws, { role: "watcher" }));
+  return ["-p", "--model", model, "--effort", "low", "--permission-mode", mode, "--settings", settings, "--append-system-prompt-file", block, "--allowedTools", tools.join(",")];
 }
 
 // The lead's own mode. Every watcher run messages the lead, and a session holds a cross-session
