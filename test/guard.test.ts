@@ -1044,6 +1044,39 @@ test("the lead adds a ruleset to a factory-own repo, and nobody writes one any o
   for (const role of ["assistant", "builder", "designer"]) assert.match(verdict(create("alex/factory"), { ...pr, role }) ?? "passed", /is the lead's/, role);
 });
 
+// `gh repo edit <product repo> --visibility public` once passed for every role.
+test("a repo's settings are the human's, and on a factory-own repo only what cannot be taken back", () => {
+  const settings = (r: string) => [`gh repo edit ${r} --enable-wiki=false`, `gh repo edit https://github.com/${r} -d "new words"`, `gh repo rename -R ${r} new-name --yes`,
+    `gh secret set TOKEN -R ${r} --body x`, `gh secret delete TOKEN --repo=${r}`, `gh variable set X -R ${r} -b y`, `gh repo deploy-key add key.pub -R ${r} -t ci`,
+    `gh repo deploy-key -R ${r} delete 7`, `gh repo autolink create -R ${r} T- https://x/<num>`, `gh api -X PATCH repos/${r} -F has_wiki=false`, `gh api -X PATCH /repos/${r} -f name=x`,
+    `gh api -X PUT repos/${r}/collaborators/mallory -f permission=admin`, `gh api -X POST repos/${r}/hooks --input hook.json`, `gh api -iXDELETE repos/${r}/hooks/7`,
+    `gh api repos/${r}/keys -f title=k -f key=x`, `gh api -X PUT repos/${r}/actions/secrets/TOKEN -f encrypted_value=x -f key_id=1`,
+    `gh api -X PUT repos/${r}/actions/permissions -F enabled=true`, `gh api -X PUT repos/${r}/topics -f 'names[]=x'`, `gh api -X DELETE repos/${r}/vulnerability-alerts`];
+  const never = (r: string) => [`gh repo edit ${r} --visibility public --accept-visibility-change-consequences`, `gh repo edit --visibility=private ${r}`,
+    `gh repo archive ${r} --yes`, `gh repo unarchive ${r}`, `gh repo delete ${r} --yes`, `gh api -X DELETE repos/${r}`, `gh api -X PATCH repos/${r} -F private=false`,
+    `gh api -X PATCH repos/${r} -f visibility=public`, `gh api -X PATCH repos/${r} -F archived=true`, `gh api -X PATCH repos/${r} --input body.json`,
+    `gh api -X PATCH repos/${r} -f "$K=true"`, `gh api -X POST repos/${r}/transfer -f new_owner=mallory`];
+  const unnamed = ["gh repo edit --enable-wiki", "gh repo edit $REPO --enable-wiki", "gh repo rename new-name", "gh repo archive", "gh secret set TOKEN --body x",
+    "gh secret set TOKEN --org acme --body x", "gh secret set TOKEN --org acme -R alex/factory --body x", "gh secret set TOKEN --user --body x",
+    "gh api -X PATCH 'repos/{owner}/{repo}' -F has_wiki=false", "gh api -X POST repos/$REPO/hooks --input h.json", "gh api -X POST repos/alex/$R/hooks --input h.json",
+    "gh api -X PATCH repositories/42 -F has_wiki=false", "gh api -X PUT orgs/acme/teams/x/repos/acme/api -f permission=admin", "gh api -X POST orgs/acme/hooks --input h.json",
+    `gh api graphql -f query='mutation { updateRepository(input: {repositoryId: "x", hasWikiEnabled: false}) { clientMutationId } }'`];
+  const reads = ["gh repo view acme/api", "gh repo list acme", "gh repo edit --help", "gh secret list -R acme/api", "gh variable get X -R acme/api", "gh repo deploy-key list -R acme/api",
+    "gh api repos/acme/api", "gh api repos/acme/api/hooks", "gh api repos/acme/api/collaborators", "gh api orgs/acme/teams"];
+  const work = ["gh repo clone acme/api", "gh repo set-default acme/api", "gh label create x -R acme/api", "gh api repos/acme/api/issues/7/labels -f 'labels[]=x'",
+    "gh api -X PUT repos/acme/api/contents/hooks/a.ts -f message=m -f content=eA== -f branch=feat/x", "gh api -X POST repos/acme/api/actions/runs/7/rerun-failed-jobs",
+    "gh api -X PATCH repos/acme/api/pulls/8701 -f title=x", "gh workflow run ci.yml -R acme/api"];
+  const wrong: string[] = [];
+  for (const role of ["lead", "assistant", "builder", "designer"]) {
+    const ctx: GuardContext = { ...pr, role };
+    for (const c of [...settings("acme/api"), ...never("acme/api"), ...never("alex/factory"), ...unnamed]) if (verdict(c, ctx) === null) wrong.push(`${role} allowed: ${c}`);
+    for (const c of [...settings("alex/factory"), ...settings("Acme/Workspace"), ...reads, ...work]) if (verdict(c, ctx) !== null) wrong.push(`${role} refused: ${c} (${verdict(c, ctx)})`);
+  }
+  assert.deepEqual(wrong, []);
+  assert.equal(verdict("gh repo edit acme/api --enable-wiki", pr), "gh repo edit: the settings of acme/api are the human's");
+  assert.equal(verdict("gh repo edit alex/factory --visibility public", { ...pr, role: "lead" }), "changing a repo's visibility is the human's, on every repo");
+});
+
 // A lead launched before --allow-close was rendered into its settings has none; its guard finds the
 // list through the workspace instead, and the flag still wins when given.
 test("the lead's guard finds the allow-close list through its workspace when the flag is missing", () => {
