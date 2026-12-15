@@ -3,6 +3,7 @@
 // conversation is never resumed: a resumed session keeps the command line and context it started
 // with. The lead's CLAUDE.md and its first prompt (`factory status`, the records in state/) are the
 // way back into its work.
+import { backendFor } from "./backends/index.js";
 import type { Agent } from "./config.js";
 import { findSession } from "./fleet.js";
 import { launch, leadPrompt, roleAppendix, roleOf } from "./launch.js";
@@ -12,7 +13,10 @@ import type { Workspace } from "./workspace.js";
 export function bringUpLead(ws: Workspace, ld: Agent, t: Transport, out: (line: string) => void = console.log): void {
   const s = findSession(t, ld.name);
   if (t.alive(s)) {
-    out(`${ld.name} already running (${s.id})`);
+    const login = ld.host || !s.id ? null : (backendFor(ld).loginNeeded?.(s.id) ?? null);
+    out(login
+      ? `${ld.name} is listed (${s.id}) but does nothing until you log in. Claude Code says: ${login}. Run \`claude auth login\`, then \`factory restart-lead\`.`
+      : `${ld.name} already running (${s.id})`);
     return;
   }
   // Read before anything starts: a missing brief refuses here.

@@ -1,7 +1,7 @@
 // Every start is a fresh session, with the role's prompt and the config's model and effort now: an
 // old conversation is never resumed.
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { Session } from "../src/fleet.js";
@@ -69,6 +69,24 @@ test("factory up leaves a running lead alone", () => {
   const out: string[] = [];
   bringUpLead(ws, ld, t, (l) => out.push(l));
   assert.deepEqual([started, stopped, out], [[], [], ["ada already running (l1)"]]);
+});
+
+// An expired login leaves the session listed and alive, so it once read as running.
+test("factory up says a lead that waits for a login does, and what to do", () => {
+  const says = (state: object) => {
+    const job = join(process.env.CLAUDE_CONFIG_DIR as string, "jobs", "l2");
+    mkdirSync(job, { recursive: true });
+    writeFileSync(join(job, "state.json"), JSON.stringify(state));
+    const { t, started } = fake([{ id: "l2", name: ld.name, kind: "background", state: "blocked", alive: true }]);
+    const out: string[] = [];
+    bringUpLead(ws, ld, t, (l) => out.push(l));
+    assert.deepEqual(started, []);
+    return out;
+  };
+  assert.deepEqual(says({ state: "blocked", detail: "Login expired", needs: "login required — run /login · Login expired" }),
+    ["ada is listed (l2) but does nothing until you log in. Claude Code says: login required — run /login · Login expired. Run `claude auth login`, then `factory restart-lead`."]);
+  assert.deepEqual(says({ state: "blocked", detail: "asked a question", needs: "which login page should change?" }), ["ada already running (l2)"], "a lead that waits for an answer is running");
+  assert.deepEqual(says({ state: "working", detail: "Login expired" }), ["ada already running (l2)"]);
 });
 
 test("the ended rows a start clears are the agent's own, never the live one or another's", () => {

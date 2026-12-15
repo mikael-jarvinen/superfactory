@@ -126,19 +126,29 @@ function launchArgs(spec: LaunchSpec): string[] {
 // `claude --bg` says "backgrounded" and exits 0 before the session has read its own flags, and one that
 // dies there has no log for `claude logs` to print. Its reason is in its state file: state, detail
 // and, for a session that waits on a person, needs.
-function whyNot(id: string, here: boolean): string {
-  const file = join(claudeConfigDir(), "jobs", id, "state.json");
-  const look = `Look in ${file}${here ? "" : " there"} for the reason, or run \`claude logs ${id}\`${here ? "" : " there"}.`;
-  if (!here || !/^\w+$/.test(id)) return look;
+const stateFile = (id: string) => join(claudeConfigDir(), "jobs", id, "state.json");
+function readState(id: string): { state?: unknown; said?: string } | null {
+  if (!/^\w+$/.test(id)) return null;
   try {
-    const s = JSON.parse(readFileSync(file, "utf8")) as { state?: unknown; detail?: unknown; needs?: unknown };
-    const said = [s.needs, s.detail].find((x): x is string => typeof x === "string" && x.trim() !== "");
-    if (!said) return look;
-    const old = /unknown option/.test(said) ? " Claude Code is too old for the factory: run `claude update`, then `factory doctor`." : "";
-    return `Claude Code says it is ${typeof s.state === "string" ? s.state : "not running"}: ${squash(said, 300)} (${file}).${old}`;
+    const s = JSON.parse(readFileSync(stateFile(id), "utf8")) as { state?: unknown; detail?: unknown; needs?: unknown };
+    return { state: s.state, said: [s.needs, s.detail].find((x): x is string => typeof x === "string" && x.trim() !== "") };
   } catch {
-    return look;
+    return null;
   }
+}
+
+function loginNeeded(id: string): string | null {
+  const s = readState(id);
+  return s?.state === "blocked" && s.said && /^login (required|expired)|\/login\b/i.test(s.said) ? squash(s.said, 300) : null;
+}
+
+function whyNot(id: string, here: boolean): string {
+  const file = stateFile(id);
+  const look = `Look in ${file}${here ? "" : " there"} for the reason, or run \`claude logs ${id}\`${here ? "" : " there"}.`;
+  const s = here ? readState(id) : null;
+  if (!s?.said) return look;
+  const old = /unknown option/.test(s.said) ? " Claude Code is too old for the factory: run `claude update`, then `factory doctor`." : "";
+  return `Claude Code says it is ${typeof s.state === "string" ? s.state : "not running"}: ${squash(s.said, 300)} (${file}).${old}`;
 }
 
 export const claudeBackend = {
@@ -157,6 +167,7 @@ export const claudeBackend = {
     if (remove) scoped(["rm", id]);
   },
   whyNot,
+  loginNeeded,
   sessions(includeDone = false) {
     const r = scoped(["agents", "--json", ...(includeDone ? ["--all"] : [])], LISTING_TIMEOUT_MS);
     if (r.status === 124) throw new ListingTimedOut(`\`claude agents --json\` did not answer in ${LISTING_TIMEOUT_MS / 1000} s`);

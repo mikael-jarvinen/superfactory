@@ -51,6 +51,9 @@ export interface AgentBackend extends BackendCapabilities {
   // Why a start did not come up, as whole sentences for the error that says so: the CLI's own reason
   // when the session was on this machine (`here`) and left one, else where to look.
   whyNot(id: string, here: boolean): string;
+  // What a live session on this machine says when it only waits for a login, or null. It is listed as
+  // alive, and does nothing until someone logs in.
+  loginNeeded?(id: string): string | null;
 
   // sessions() throws ListingTimedOut on a hang; sessionsAsync() resolves to [] on any failure.
   sessions(includeDone?: boolean): Session[];

@@ -31,7 +31,8 @@ export const factoryCommand = () => `${shq(process.execPath)} ${shq(CLI)}`;
 // A template is templates/<name>.json, or a file of the same shape named by path:
 //   hooks           the hooks this role runs; config's extra_hooks are added
 //   guard           the guard's policy, when hooks has guard
-//   tracker_writes  true for the one role that moves tickets; everyone else is refused them
+//   tracker_writes  true for the lead, the one role that moves tickets. Another role that uses the
+//                   same template is refused them all the same, and may read
 //   write_dirs      "logs" or "state": where a readonly guard also lets a redirect write
 //   work_dir        a readonly role's own scratch directory under its cwd, where Edit and Write
 //                   and the guard's redirects are allowed: what a designer publishes is written there
@@ -89,7 +90,7 @@ const DIALOGS = "EnterPlanMode|ExitPlanMode|AskUserQuestion";
 const CHAT = "mcp__claude_ai_Slack__.*";
 // Every MCP tool: the hook picks the GitHub comment tools itself (MCP_COMMENT_TOOLS, any case).
 const COMMENT_TOOLS = "Bash|mcp__.*";
-// The tracker's write tools, refused for every role but the one that moves tickets. Whatever
+// The tracker's write tools, Jira's and Confluence's, refused for every role but the lead. Whatever
 // [tracker] kind is: a session has the connectors of the human's own account, so a workspace with no
 // tracker, or a local one, can still reach their Jira. Reads stay open to everyone. Jira comes through the
 // "claude.ai Atlassian MCP" connector (mcp__claude_ai_Atlassian_MCP__*), whose execute-family tools
@@ -237,7 +238,7 @@ export function renderSettings(ws: Workspace, s: SessionSettings, messageTool: s
     } else if (h === "no-side-channels") {
       // the role decides whether a Slack read passes (hooks/no-side-channels.ts)
       add("PreToolUse", CHAT, ["hook", "no-side-channels", "--lead", leadName, "--role", s.role], 5);
-      if (!t.trackerWrites) add("PreToolUse", TRACKER_WRITES, ["hook", "no-side-channels", "--lead", leadName], 5);
+      if (!t.trackerWrites || s.role !== "lead") add("PreToolUse", TRACKER_WRITES, ["hook", "no-side-channels", "--lead", leadName], 5);
     } else {
       // The inbox is the lead's, so only the lead's stop is held for it.
       const args = ["--workspace", ws.dir, "hook", "status", "--agent", s.name, ...(s.role === "lead" ? ["--inbox"] : [])];
