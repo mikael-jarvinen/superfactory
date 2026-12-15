@@ -349,7 +349,7 @@ test("allocation order, reclaiming a removed worktree, and taking over the stack
 });
 
 // Boot runs async, so the factory is run without blocking the server the slots are probed on.
-test("boot: up only for the slots that do not answer, the reserved one included, once Docker answers", async () => {
+test("boot: up only for the slots that do not answer, once Docker answers, and the reserved one only with start_own_stack", async () => {
   const { dir, ws, wt } = setup();
   ok(factory(dir, ["stack", "up"], { cwd: wt("web", "APP-2", "dan") }), "place app slot 2");
   calls(dir);
@@ -378,6 +378,14 @@ test("boot: up only for the slots that do not answer, the reserved one included,
   assert.deepEqual(calls(dir), []);
 
   writeFileSync(join(dir, "docker-up"), "");
+  const off = await boot();
+  assert.equal(off.status, 0, off.stdout);
+  assert.match(off.stdout, /app slot 0: reserved, Alex's own; left alone, as human\.start_own_stack is off/);
+  assert.match(off.stdout, /app slot 2: answers \(web, api\)/, "the builders' slots are checked all the same");
+  assert.deepEqual(calls(dir), [], "nothing runs on the human's checkouts");
+
+  const toml = join(dir, "factory.toml");
+  writeFileSync(toml, readFileSync(toml, "utf8").replace('name = "Alex"', 'name = "Alex"\nstart_own_stack = true'));
   const r = await boot();
   assert.equal(r.status, 0, r.stdout);
   assert.match(r.stdout, /app slot 0: web, api not answering; bringing it up on web=web api=api/);

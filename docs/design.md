@@ -52,6 +52,9 @@ src/
   claude-bin.ts   which claude binary to run
   remote.ts       the transport for an agent with a host: each session operation is a request
                   to the factory daemon there, and a host that cannot be asked is unknown
+  workspace-block.ts  what opens every session's appended system prompt, the watchers' included: the
+                  human's name, the workspace's and the checkouts' paths, the reserved slots, and
+                  by `[human] agents_may_change_checkouts` whether those may be changed
   launch.ts       the launch spec the agent's backend renders, appendix assembly, the READY
                   handshake
   settings.ts     render each role's Claude Code settings at launch into logs/run/
@@ -200,8 +203,8 @@ The program owns the slots. The workspace owns what a slot runs.
   release, offered to scripts as `factory stack run-detached` and `factory stack wait-http`
 - exports the TSV the board reads
 - at every `factory up`, in the background, waits for Docker and runs `up` on each placed slot,
-  reserved ones on the human's checkouts, whose health urls do not answer; it logs to
-  `logs/stacks/boot.log` and never runs any other verb
+  and with `[human] start_own_stack` on each reserved one, on the human's checkouts, whose health
+  urls do not answer; it logs to `logs/stacks/boot.log` and never runs any other verb
 
 **A stack script** is called as `<script> <verb>`, with this environment:
 - `FACTORY_STACK`, `FACTORY_SLOT`

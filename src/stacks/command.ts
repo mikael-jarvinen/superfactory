@@ -11,8 +11,9 @@ export const STACK_USAGE = `  stack up|down|destroy|url|status|doctor [--stack S
                                   status and doctor without --slot cover every slot. up, down and
                                   destroy pass <args> to the script after the verb.
   stack boot [--wait S]           for factory up, which starts it detached: wait up to S seconds
-                                  (default 600) for Docker, then run up on every placed slot,
-                                  reserved ones included, whose sites do not answer
+                                  (default 600) for Docker, then run up on every placed slot
+                                  whose sites do not answer, a reserved one only with
+                                  human.start_own_stack
   stack run-detached --pid-file F --log L [--cwd D] [--port P] -- <command>...
                                   for stack scripts: stop what F names and its children, wait for
                                   P to be released, then start the command in a session of its own

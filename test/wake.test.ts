@@ -174,7 +174,7 @@ test("factory wake: already live, started fresh, or not", () => {
   // each role that wake starts: its role's first prompt and the model and effort the config gives now
   const lines: Record<string, RegExp> = {
     ada: /--name ada --model opus --effort high --autocompact 1M --permission-mode bypassPermissions .*factory status/,
-    vega: /--name vega --model opus --permission-mode auto You are one of Ada's assistants\. Read CLAUDE\.md, reply exactly READY, and wait for a task from Ada\.$/,
+    vega: /--name vega --model opus --permission-mode auto --append-system-prompt-file \S+ You are one of Ada's assistants\. Read CLAUDE\.md, reply exactly READY, and wait for a task from Ada\.$/,
   };
   for (const [name, line] of Object.entries(lines)) {
     rmSync(join(ws, "live.json"));
@@ -219,7 +219,7 @@ test("factory assistant <name> starts an assistant that is off fresh, and leaves
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, "vega started (new1)\n");
   assert.equal(starts().length, 1);
-  assert.match(starts()[0]!, /--name vega --model opus --permission-mode auto You are one of Ada's assistants/);
+  assert.match(starts()[0]!, /--name vega --model opus --permission-mode auto --append-system-prompt-file \S+ You are one of Ada's assistants/);
   // the ended row goes once the fresh one is up
   assert.ok(calls().includes("stop v1") && calls().includes("rm v1"), calls().join("\n"));
   put("live.json", [sess("new1", "vega")]);

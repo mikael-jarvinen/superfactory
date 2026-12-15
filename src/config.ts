@@ -162,7 +162,10 @@ export interface PrimaryHost {
 export interface Config {
   file: string;
   dir: string;
-  human: { name: string; legacyMessageKind?: string };
+  // startOwnStack: `factory up` also brings up the reserved slots, which are the human's own stacks.
+  // agentsMayChangeCheckouts: what every session's prompt says about the human's checkouts and those
+  // stacks (workspace-block.ts). Both are off unless asked for.
+  human: { name: string; legacyMessageKind?: string; startOwnStack: boolean; agentsMayChangeCheckouts: boolean };
   github: { org?: string; bots: string[]; ownRepos: string[]; leadMerges: string[] };
   paths: { repos: string; state: string; logs: string };
   repos: Record<string, Repo>;
@@ -347,6 +350,8 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
   const human = reader(problems, "human", top.table("human") ?? {});
   const humanName = human.str("name", true) ?? "";
   const legacyMessageKind = human.str("legacy_message_kind");
+  const startOwnStack = human.bool("start_own_stack") ?? false;
+  const agentsMayChangeCheckouts = human.bool("agents_may_change_checkouts") ?? false;
   human.done();
 
   const gh = reader(problems, "github", top.table("github") ?? {});
@@ -815,7 +820,7 @@ export function validate(doc: Table, file: string, env: NodeJS.ProcessEnv = proc
   if (problems.length) throw new ConfigError(file, problems);
   return {
     file: resolve(file), dir,
-    human: { name: humanName, legacyMessageKind },
+    human: { name: humanName, legacyMessageKind, startOwnStack, agentsMayChangeCheckouts },
     github, paths, repos, stacks, hosts, ...(primary ? { primary } : {}), roles, agents, tracker, wiki, board, peers, gate, watchers, worktree, analytics,
   };
 }

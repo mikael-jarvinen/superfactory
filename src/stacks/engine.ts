@@ -243,7 +243,7 @@ function checkSlot(stack: Stack, slot: number): void {
 
 function refuseReserved(ws: Workspace, stack: Stack, slot: number): void {
   if (stack.reserve.includes(slot))
-    die(`${stack.key} slot ${slot} is reserved: it is ${ws.config.human.name}'s own, and the factory only ever brings it up at boot, never stops or destroys it`);
+    die(`${stack.key} slot ${slot} is reserved: it is ${ws.config.human.name}'s own, and the factory never stops or destroys it, and brings it up only at boot, with human.start_own_stack`);
 }
 
 // ---------------------------------------------------------------- allocation and placement
@@ -716,8 +716,9 @@ export function stackDoctor(ws: Workspace, w: Where): { lines: string[]; ok: boo
 
 // ---------------------------------------------------------------- boot
 
-// `factory up` brings back every slot whose sites do not answer, the reserved ones included, so a
-// reboot needs nobody to start each stack by hand. It runs detached, since one up can take minutes.
+// `factory up` brings back every slot whose sites do not answer, so a reboot needs nobody to start
+// each stack by hand. A reserved slot is the human's own checkouts, so it is left alone unless
+// human.start_own_stack says otherwise. It runs detached, since one up can take minutes.
 // A slot that answers costs one probe, and boot never runs anything but `up`.
 export const bootLog = (ws: Workspace) => join(ws.logsDir, "stacks", "boot.log");
 const bootLock = (ws: Workspace) => join(ws.logsDir, "stacks", "boot.lock");
@@ -789,6 +790,10 @@ export async function stackBoot(ws: Workspace, o: { waitS: number }, out: Out = 
         const v = viewSlot(ws, stack, reg, n);
         if (v.kind === "free" || v.kind === "vanished") {
           say(`${name}: ${describe(v, ws.config.human.name)}; nothing to bring up`);
+          continue;
+        }
+        if (v.kind === "reserved" && !ws.config.human.startOwnStack) {
+          say(`${name}: ${describe(v, ws.config.human.name)}; left alone, as human.start_own_stack is off`);
           continue;
         }
         const sites = sitesOf(ws, stack, reg, n, say);

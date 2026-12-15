@@ -58,7 +58,7 @@ A workspace contains:
 | `prompts/queue.md` | When `tracker.kind` is `"jira"`. |
 | `CLAUDE.md` in an agent's own `cwd` | When an agent gives one. It starts there instead of in its role's `cwd`. The `designer` template's `work/` goes there too; ignore it in git. |
 | `[hosts.<name>]` `token_file` and `hash_files` | When an agent names a `host`. Its sessions run on that machine, and every session operation is a request to the factory daemon there. `hash_files` names exactly two files: the daemon's config, then the workspace config it launches from. The agent's `cwd`, or its role's, is a path on that machine: absolute, with no `~` or `$`. A host that does not answer leaves its agents unknown, never stopped or dropped, wherever the fleet is shown. A builder runs where its worktrees are, so a builder with a `host` needs every one of its repos to name that `host` too, with an absolute `path` there. Such a repo is in no stack, no agent elsewhere has it as an `--add-dir`, and its builder takes no `repo:` appendix items. `git_over` is `"https"` unless set: every git that reaches GitHub there, the daemon's fetches and the sessions' pushes, goes over https through gh. Set `git_over = "ssh"` for a machine with an ssh key for GitHub and no gh login, and they use each checkout's origin as it is. The board's analytics read that machine's Claude transcripts over `ssh <ssh> python3 -`, where `ssh` is the host's name unless set (an alias in `~/.ssh/config`, or `user@host`). The board runs as a service with no ssh agent, so that destination needs a key ssh finds on its own, an `IdentityFile` with no passphrase; its agents count from the first read, and are named as not counted yet until then or while it fails. |
-| Each file in an agent's `appendix` | When an agent names it. A `repo:` entry lives in the repo checkout instead. |
+| Each file in an agent's `appendix` | When an agent names it. A `repo:` entry lives in the repo checkout instead. Every session is also told, ahead of these, the human's name, the paths of the workspace and the checkouts, and that those checkouts and the reserved slots are the human's and not to be changed. With `[human] agents_may_change_checkouts = true` the builders and the lead may update them, stashing what is uncommitted first. |
 | Each `stacks.<name>.script` | When a stack names one. [examples/stacks/app.sh](examples/stacks/app.sh) is a minimal one to start from; the contract is in [docs/design.md](docs/design.md). |
 | A settings or `mcp_config` file | When a role names one by path. |
 | `demo.env` | Optional. See Demos below. |
@@ -118,7 +118,7 @@ The human:
 | Command | What it does |
 |---|---|
 | `factory doctor` | What this machine and workspace lack. |
-| `factory up [--fresh]` | Start the board and the lead, and in the background any stack slot that does not answer. `--fresh` starts a new thread. |
+| `factory up [--fresh]` | Start the board and the lead, and in the background any stack slot that does not answer, the human's own reserved slots only with `[human] start_own_stack = true`. `--fresh` starts a new thread. |
 | `factory down` | Stop every fleet session and the board. |
 | `factory restart-lead [--fresh]` | Stop the lead, then `up`. |
 | `factory status` | Sessions, and every open work item. |

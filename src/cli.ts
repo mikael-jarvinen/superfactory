@@ -66,7 +66,8 @@ usage: factory [--workspace <dir>] <command> [options]
                                   config, then each stack script's own doctor. Reads only.
                                   Exit 1 when anything is missing.
   up                              start the board, and the lead (always a fresh session if it is off);
-                                  in the background, bring up every stack slot that does not answer
+                                  in the background, bring up every stack slot that does not answer,
+                                  the human's own only with human.start_own_stack
   down                            stop every fleet session and the board
   restart-lead                    stop the lead, then up: a fresh session
   status [--all]                  sessions joined with the state store
@@ -603,7 +604,7 @@ function cmdDispatch(ws: Workspace, argv: string[]) {
   const fixing = fixRound || fixOff || cur === "fixing";
   const firstPrompt = fixing ? fixingPrompt(ws, ag, ticket, handoffPath(wt)) : buildingPrompt(ws, ag, ticket, handoffPath(wt));
   const prompt = (given ?? firstPrompt) + (noSlot ? `\n\n${noSlot}` : "");
-  const started = launch(ws, ag, wt, prompt, appendix?.text ?? null, "build", t, { overrides });
+  const started = launch(ws, ag, wt, prompt, appendix.text, "build", t, { overrides });
   if (rec === null || cur === null) {
     transition(ws, ticket, "building", { agent: name, stack, worktree: wt, evidence: `building session ${started.id}` });
   } else {
@@ -618,7 +619,7 @@ function cmdDispatch(ws: Workspace, argv: string[]) {
   titled(ws, ticket, str(v.title));
   console.log(`${name} started (${started.id}) for ${ticket} as a ${fixing ? "FIX ROUND" : "BUILDING"} session`);
   console.log(`  worktree ${wt} (${how})`);
-  console.log(`  appendix ${appendix ? appendix.labels.join(", ") : "-"}`);
+  console.log(`  appendix ${appendix.labels.join(", ") || "-"}`);
   const d = rec?.design;
   if (d?.approved) console.log(`  design approved by ${ws.config.human.name} (${d.approved_at}): slides ${d.slides} canvas ${d.canvas}. The brief carries it.`);
   else if (d) console.log(`  warning: ${ticket} has a design ${ws.config.human.name} has not approved (${d.slides ?? d.canvas ?? "no link"})`);
