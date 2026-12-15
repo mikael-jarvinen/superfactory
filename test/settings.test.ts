@@ -119,6 +119,28 @@ test("nobody but the lead writes to Jira when the tracker is none, or local, eit
   }
 });
 
+// The assistants may use the lead's template, which lets its role write to the tracker.
+test("an assistant on the lead's template reads Jira and Confluence, and writes neither", () => {
+  const dir = tempWorkspace(TOML.replace("[tracker]", `[roles.assistant]
+cwd = "assistants"
+settings = "lead"
+
+[[agents]]
+name = "val"
+role = "assistant"
+
+[tracker]`));
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const refuses = (name: string, tool: string) => (render(dir, name).hooks.PreToolUse ?? [])
+    .filter((e) => e.matcher?.startsWith("mcp__claude_ai_Atlassian") && new RegExp(e.matcher).test(`mcp__claude_ai_Atlassian_MCP__${tool}`))
+    .map((e) => runHook(e.hooks[0]!.command, { tool_name: `mcp__claude_ai_Atlassian_MCP__${tool}`, tool_input: {} }).status);
+  for (const w of ["editJiraIssue", "transitionJiraIssue", "addOrEditJiraIssueComment", "updateConfluenceContent", "executeWrite", "executeDestructive"]) {
+    assert.deepEqual(refuses("val", w), [2], `assistant: ${w}`);
+    assert.deepEqual(refuses("ada", w), [], `lead: ${w}`);
+  }
+  for (const r of ["getJiraIssue", "searchJiraIssuesUsingJql", "getConfluenceContent", "searchConfluence", "executeRead"]) assert.deepEqual(refuses("val", r), [], r);
+});
+
 // The rule once sat in a workspace's own settings under one folder name, and protected nothing in a
 // workspace with another.
 test("the lead may not edit the state store, wherever the workspace is, and only the lead's settings say so", () => {
