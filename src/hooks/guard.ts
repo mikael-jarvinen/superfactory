@@ -17,7 +17,8 @@
 // when it names one of them by URL, and so is renaming a branch of one to main. Deleting a branch
 // through the API is allowed outside the --org, and for the lead in an --own-repo when GitHub says
 // the branch is merged into the default branch. A ruleset is written by the lead alone, as a new one
-// on an --own-repo (checkRuleset).
+// on an --own-repo (checkRuleset). The settings of every repo but an --own-repo are the human's, and
+// so are any repo's visibility, transfer, archiving and deletion (checkRepoSettings).
 //
 // Why a parser and not regexes: a blocklist cannot enumerate a shell (`command git commit`, a
 // newline before the command, `git -c x=y push origin main`, `git push origin CL-1:main`,
@@ -972,6 +973,10 @@ const GH_VALUES: Record<string, Record<string, string>> = {
   "pr reopen": { ...REPO, ...COMMENT },
   "issue close": { ...REPO, ...COMMENT, "-r": "reason", "--reason": "reason", "--duplicate-of": "duplicate-of" },
   "issue reopen": { ...REPO, ...COMMENT },
+  "repo edit": { ...REPO, "-d": "description", "--description": "description", "-h": "homepage", "--homepage": "homepage", "--default-branch": "default-branch",
+    "--add-topic": "add-topic", "--remove-topic": "remove-topic", "--squash-merge-commit-message": "squash-message", "--visibility": "visibility" },
+  settings: { ...REPO, "-o": "org", "--org": "org", "-b": "body", "--body": "body", "-e": "env", "--env": "env", "-f": "env-file", "--env-file": "env-file",
+    "-a": "app", "--app": "app", "-r": "repos", "--repos": "repos", "-v": "visibility", "--visibility": "visibility", "-t": "title", "--title": "title" },
   api: {
     "-f": "raw-field", "--raw-field": "raw-field", "-F": "field", "--field": "field", "-H": "header", "--header": "header",
     "-X": "method", "--method": "method", "-q": "jq", "--jq": "jq", "-t": "template", "--template": "template",
@@ -1032,6 +1037,8 @@ export function parseGh(cmd: string, args: string[]): GhArgs {
   return out;
 }
 
+// The method of a `gh api` call: with no -X, a field or --input makes it a POST.
+const apiMethod = (p: GhArgs) => (last(p, "method") ?? (fieldsOf(p).length || last(p, "input") !== undefined ? "POST" : "GET")).toUpperCase();
 const last = (p: GhArgs, name: string) => p.flags.filter(([n]) => n === name).at(-1)?.[1];
 
 // A field of gh api: -f is a string, -F typed (an @file or @- is read by gh).
@@ -1216,7 +1223,7 @@ function checkCommentWrite(raw: string[]): void {
   // (api.github.com, or a GHE's /api/graphql): read as checkApiProtect reads it
   if (/^(api\/)?graphql\/?(\?.*)?$/i.test(endpoint.replace(/^https?:\/\/[^/]+/i, "").replace(/^\/+/, ""))) return checkGraphql(p);
   const fields = fieldsOf(p);
-  const method = (last(p, "method") ?? (fields.length || last(p, "input") !== undefined ? "POST" : "GET")).toUpperCase();
+  const method = apiMethod(p);
   if (method === "GET" || method === "DELETE" || !commentRoute(endpoint)) return;
   if (last(p, "input") !== undefined) refuse(UNCHECKABLE);
   // a review's own body and each of its comments' (comments[][body])
@@ -1303,7 +1310,7 @@ const HOW_TO_PROTECT = "the lead adds a ruleset to one of the factory's own repo
 const RULESET_CREATE = /^gh api (?:-X|--method) POST \/?repos\/([\w.-]+\/[\w.-]+)\/rulesets --input (\/[\w.@+/-]+)$/;
 function checkRuleset(args: string[], ctx: GuardContext): void {
   const p = parseGh("api", args);
-  const method = (last(p, "method") ?? (fieldsOf(p).length || last(p, "input") !== undefined ? "POST" : "GET")).toUpperCase();
+  const method = apiMethod(p);
   if (method === "GET" || method === "HEAD" || !p.pos.some((e) => /\/rulesets(?:[/?]|$)/i.test(e))) return;
   if (ctx.role !== "lead") refuse("writing a ruleset is the lead's, and only as a new one on one of the factory's own repos");
   if (method !== "POST") refuse(`a ${method} of a ruleset can take protection away, so it is the human's; ${HOW_TO_PROTECT}`);
@@ -1328,7 +1335,6 @@ function checkRuleset(args: string[], ctx: GuardContext): void {
 }
 
 function checkApiProtect(args: string[], ctx: GuardContext): void {
-  checkRuleset(args, ctx);
   const a = apiCall(args);
   if (a.method === "GET" || a.method === "HEAD") return;
   const ep = a.endpoint.replace(/^https?:\/\/[^/]+/, "").replace(/^\/+/, "");
@@ -1341,6 +1347,8 @@ function checkApiProtect(args: string[], ctx: GuardContext): void {
       refuse("merging, closing, locking, deleting or updating a PR's branch through GraphQL is not allowed; use gh pr merge, gh pr close or gh pr update-branch");
     if (queries.some((q) => /\bmutation\b/.test(q) && GQL_PROTECTION.test(q)))
       refuse(`writing a ruleset or a branch protection rule through GraphQL is not allowed; ${HOW_TO_PROTECT}`);
+    if (queries.some((q) => /\bmutation\b/.test(q) && GQL_SETTINGS.test(q)))
+      refuse("changing a repo's settings through GraphQL is not allowed: it names the repo by an id the guard cannot read");
     return;
   }
   const own = (repo: string) => ctx.ownRepos.some((r) => r.toLowerCase() === repo.toLowerCase());
@@ -1374,9 +1382,71 @@ function checkApiProtect(args: string[], ctx: GuardContext): void {
   if (!m[3]) refuse(`a ${a.method} of the repo ${repo} itself is the human's call`);
 }
 
+// A repo's settings, by gh or the REST API. Outside the factory's own repos every one of them is the
+// human's: visibility, features, name, who has access, secrets, webhooks, keys, what Actions may do.
+// On an --own-repo the rest is allowed, and what cannot be taken back is not: visibility, transfer,
+// archiving, deletion. A repo the command does not spell out is nobody's the guard can check.
+const SETTINGS_READS: Record<string, Set<string>> = {
+  secret: new Set(["list", "ls"]), variable: new Set(["list", "ls", "get"]), "deploy-key": new Set(["list", "ls"]), autolink: new Set(["list", "ls", "view"]),
+};
+const API_SETTINGS = new RegExp("^repos/([^/]+)/([^/]+)/(?:collaborators|invitations|hooks|keys|topics|autolinks|environments|pages|properties|interaction-limits|" +
+  "vulnerability-alerts|automated-security-fixes|private-vulnerability-reporting|immutable-releases|code-scanning/default-setup|tags/protection|" +
+  "(?:actions|dependabot|codespaces|agents)/(?:organization-)?(?:secrets|variables|permissions|runners|oidc|cache/(?:usage-policy|retention-limit|storage-limit)))(?:[/?]|$)", "i");
+const GQL_SETTINGS = /\b(unarchiveRepository|updateRepository|updateRepositoryWebCommitSignoffSetting|updateTopics|(create|update|delete)Environment)\b/i;
+const repoSlug = (r: string) => /^(?:(?:https:\/\/)?github\.com\/)?([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(r)?.[1] ?? null;
+
+function checkRepoSettings(args: string[], ctx: GuardContext): void {
+  const own = (repo: string | null) => repo !== null && ctx.ownRepos.some((r) => r.toLowerCase() === repo.toLowerCase());
+  const settings = (repo: string | null, what: string) => {
+    if (!own(repo)) refuse(repo === null ? `${what} needs its repo spelled out as owner/name, so the guard can tell whose it is` : `${what}: the settings of ${repo} are the human's`);
+  };
+  const never = (what: string) => refuse(`${what} is the human's, on every repo`);
+  const [g = "", sub = ""] = args;
+  if (g === "repo" || g === "secret" || g === "variable") {
+    const nested = g === "repo" && (sub === "deploy-key" || sub === "autolink");
+    const group = nested ? sub : g;
+    const p = parseGh(g === "repo" && sub === "edit" ? "repo edit" : "settings", args.slice(nested || g === "repo" ? 2 : 1));
+    if (p.bools.has("help")) return;
+    const what = `gh ${g} ${sub}`;
+    if (group !== "repo") {
+      const verb = p.pos[0];
+      if (verb === undefined || SETTINGS_READS[group]?.has(verb)) return;
+      if (last(p, "org") !== undefined || p.bools.has("user") || p.bools.has("u")) refuse(`${what}: an organisation's or a user's ${group}s are the human's`);
+      return settings(repoSlug(last(p, "repo") ?? ""), nested ? `${what} ${verb}` : what);
+    }
+    if (["archive", "unarchive", "delete"].includes(sub)) never(what);
+    if (sub === "rename") settings(repoSlug(last(p, "repo") ?? ""), what);
+    if (sub === "edit") {
+      if (last(p, "visibility") !== undefined) never("changing a repo's visibility");
+      settings(p.pos.length === 1 ? repoSlug(p.pos[0] as string) : null, what);
+    }
+    return;
+  }
+  if (g !== "api") return;
+  const p = parseGh("api", args.slice(1));
+  const method = apiMethod(p);
+  if (method === "GET" || method === "HEAD") return;
+  const ep = (p.pos[0] ?? "").replace(/^https?:\/\/[^/]+/, "").replace(/^\/+/, "");
+  if (/^(orgs|teams)\//i.test(ep)) refuse(`a ${method} to ${ep} changes an organisation, which is the human's`);
+  if (/^repositories\//i.test(ep)) refuse("a write to a repo by its number is not allowed: name it as repos/owner/name, so the guard can tell whose it is");
+  const named = (m: RegExpExecArray) => (/[{}$`]/.test(`${m[1]}${m[2]}`) ? null : `${m[1]}/${m[2]}`);
+  const s = API_SETTINGS.exec(ep);
+  if (s) return settings(named(s), `a ${method} to ${ep}`);
+  if (/^repos\/[^/]+\/[^/]+\/transfer\/?(\?|$)/i.test(ep)) never("transferring a repo");
+  const r = /^repos\/([^/?]+)\/([^/?]+)\/?(?:\?.*)?$/i.exec(ep);
+  if (!r) return;
+  if (method === "DELETE") never("deleting a repo");
+  const keys = fieldsOf(p).map((f) => f.key.toLowerCase());
+  if (last(p, "input") !== undefined || keys.some((k) => /[$`]/.test(k))) refuse(`the guard cannot read which settings this ${method} changes: give each as -f or -F name=value`);
+  if (keys.some((k) => ["private", "visibility", "archived"].includes(k))) never("changing a repo's visibility, or archiving it,");
+  settings(named(r), `a ${method} to ${ep}`);
+}
+
 function checkGhProtect(words: string[], ctx: GuardContext): void {
   let args = ghPath(words.slice(1));
   checkGhCommand(args);
+  if (args[0] === "api") checkRuleset(args.slice(1), ctx);
+  checkRepoSettings(args, ctx);
   // gh issue close, reopen, lock and unlock act on a PR given its number (gh's issue/close.go
   // closes it as a PR), and offline an issue's number cannot be told from a PR's: checked as gh pr
   if (args[0] === "issue" && ["close", "reopen", "lock", "unlock"].includes(args[1] ?? "")) args = ["pr", ...args.slice(1)];
