@@ -982,6 +982,68 @@ test("the lead merges a product PR on a lead_merges repo at a named head", () =>
   assert.match(refused["--admin"] as string, /^--admin is not allowed/);
 });
 
+// GitHub applies every active ruleset, so a new one can only add limits. Everything else about
+// protection, and every other repo's, stays the human's.
+test("the lead adds a ruleset to a factory-own repo, and nobody writes one any other way", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sf-ruleset-"));
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const protect = { name: "Protect main", target: "branch", enforcement: "active", bypass_actors: [], rules: [{ type: "deletion" }, { type: "non_fast_forward" }] };
+  const file = (name: string, body: unknown) => {
+    writeFileSync(join(dir, name), typeof body === "string" ? body : JSON.stringify(body));
+    return join(dir, name);
+  };
+  const ok = file("ok.json", protect);
+  const { bypass_actors: _none, ...unnamed } = protect;
+  const lead: GuardContext = { ...pr, role: "lead" };
+  const create = (repo: string, input = ok) => `gh api -X POST repos/${repo}/rulesets --input ${input}`;
+
+  for (const repo of lead.ownRepos) assert.equal(verdict(create(repo), lead), null, repo);
+  assert.equal(verdict(`gh api --method POST /repos/Alex/Factory/rulesets --input ${ok}`, lead), null);
+  assert.equal(verdict(create("alex/factory", file("unnamed.json", unnamed)), lead), null, "no bypass_actors is nobody");
+  for (const read of ["gh api repos/acme/web/rulesets", "gh api repos/acme/web/rulesets/7 --jq .name", "gh ruleset list -R acme/web"])
+    for (const ctx of [lead, pr]) assert.equal(verdict(read, ctx), null, read);
+
+  const own = "repos/alex/factory/rulesets";
+  const refused: [string, string, RegExp][] = [
+    ["another repo", create("acme/web"), /not one of the factory's own repos/],
+    ["an organisation", `gh api -X POST orgs/acme/rulesets --input ${ok}`, /cannot tell/],
+    ["PUT", `gh api -X PUT ${own}/7 --input ${ok}`, /^a PUT of a ruleset can take protection away/],
+    ["PATCH", `gh api -X PATCH ${own}/7 --input ${ok}`, /^a PATCH of a ruleset/],
+    ["DELETE", `gh api -X DELETE ${own}/7`, /^a DELETE of a ruleset/],
+    ["DELETE in a flag cluster", `gh api -iXDELETE ${own}/7`, /^a DELETE of a ruleset/],
+    ["DELETE elsewhere", "gh api -X DELETE repos/acme/web/rulesets/7", /^a DELETE of a ruleset/],
+    ["the old protection endpoint", `gh api -X PUT repos/alex/factory/branches/main/protection --input ${ok}`, /not allowed/],
+    ["removing old protection", "gh api -X DELETE repos/alex/factory/branches/main/protection", /not allowed/],
+    ["GraphQL", "gh api graphql -f query='mutation { deleteRepositoryRuleset(input: {repositoryRulesetId: \"x\"}) { clientMutationId } }'", /through GraphQL/],
+    ["GraphQL, the old rules", "gh api graphql -f query='mutation { updateBranchProtectionRule(input: {}) { clientMutationId } }'", /through GraphQL/],
+    ["a disabled ruleset", create("alex/factory", file("disabled.json", { ...protect, enforcement: "disabled" })), /"enforcement": "active"/],
+    ["a ruleset that only evaluates", create("alex/factory", file("evaluate.json", { ...protect, enforcement: "evaluate" })), /"enforcement": "active"/],
+    ["a tag ruleset", create("alex/factory", file("tag.json", { ...protect, target: "tag" })), /"target": "branch"/],
+    ["a bypass actor", create("alex/factory", file("bypass.json", { ...protect, bypass_actors: [{ actor_id: 5, actor_type: "RepositoryRole", bypass_mode: "always" }] })), /"bypass_actors": \[\]/],
+    ["a body that is not JSON", create("alex/factory", file("bad.json", "{")), /cannot read/],
+    ["a body that is not an object", create("alex/factory", file("null.json", "null")), /"enforcement"/],
+    ["a missing file", create("alex/factory", join(dir, "none.json")), /cannot read/],
+    ["a directory", create("alex/factory", dir), /cannot read/],
+    ["a device", create("alex/factory", "/dev/stdin"), /cannot read/],
+    ["stdin", create("alex/factory", "-"), /cannot tell/],
+    ["a heredoc", `${create("alex/factory", "-")} <<'E'\n${JSON.stringify(protect)}\nE`, /cannot tell/],
+    ["a relative path", create("alex/factory", "ok.json"), /cannot tell/],
+    ["a variable for the file", create("alex/factory", "$F"), /cannot tell/],
+    ["a variable for the repo", create("$REPO"), /cannot tell/],
+    ["gh's own placeholders", create("{owner}/{repo}"), /cannot tell/],
+    ["fields", `gh api ${own} -f name=x -f target=branch -f enforcement=active`, /cannot tell/],
+    ["a field beside the file", `${create("alex/factory")} -f enforcement=disabled`, /cannot tell/],
+    ["a second file", `${create("alex/factory")} --input ${join(dir, "disabled.json")}`, /cannot tell/],
+    ["another host", `${create("alex/factory")} --hostname ghe.acme.test`, /cannot tell/],
+    ["a header", `${create("alex/factory")} -H "X-HTTP-Method-Override: DELETE"`, /cannot tell/],
+    ["a command before it, which could rewrite the file", `cp /tmp/x ${ok} && ${create("alex/factory")}`, /cannot tell/],
+    ["a command after it", `${create("alex/factory")}; true`, /cannot tell/],
+    ["inside a shell", `bash -c '${create("alex/factory")}'`, /cannot tell/],
+  ];
+  for (const [what, c, why] of refused) assert.match(verdict(c, lead) ?? "passed", why, what);
+  for (const role of ["assistant", "builder", "designer"]) assert.match(verdict(create("alex/factory"), { ...pr, role }) ?? "passed", /is the lead's/, role);
+});
+
 // A lead launched before --allow-close was rendered into its settings has none; its guard finds the
 // list through the workspace instead, and the flag still wins when given.
 test("the lead's guard finds the allow-close list through its workspace when the flag is missing", () => {

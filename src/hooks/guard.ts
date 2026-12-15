@@ -16,7 +16,8 @@
 // a PR of the --org, no checkout of a protected branch. The --own-repo repos have main as their only branch and no PRs: a push to main is allowed
 // when it names one of them by URL, and so is renaming a branch of one to main. Deleting a branch
 // through the API is allowed outside the --org, and for the lead in an --own-repo when GitHub says
-// the branch is merged into the default branch.
+// the branch is merged into the default branch. A ruleset is written by the lead alone, as a new one
+// on an --own-repo (checkRuleset).
 //
 // Why a parser and not regexes: a blocklist cannot enumerate a shell (`command git commit`, a
 // newline before the command, `git -c x=y push origin main`, `git push origin CL-1:main`,
@@ -50,7 +51,7 @@
 // line's command after its five time fields or @word, up to an unescaped %), `at` and `batch` are
 // checked as commands. Text the guard cannot see is outside it, like a script file: `crontab <file>`,
 // `at -f <file>`, and a pipe from anything but echo or printf (cat cron.txt | crontab -).
-import { accessSync, constants as fsConstants, realpathSync, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix } from "node:path";
 import { parseArgs } from "node:util";
@@ -74,6 +75,8 @@ export interface GuardContext {
   // set by checkCommand when the line changes directory, so a relative path cannot be resolved
   // (cd, pushd, popd, env -C or --chdir, find -execdir or -okdir)
   cwdChanged?: boolean;
+  // set by verdict: the whole command line, for a rule that allows one exact command (checkRuleset)
+  line?: string;
   policy: Policy;
   writeDirs: string[];
   org?: string;
@@ -1285,10 +1288,47 @@ function apiCall(args: string[]): ApiCall {
 // createCommitOnBranch's branch cannot be read reliably, and git push is how a builder commits.
 // updatePullRequestBranch names its PR by a node id, whose head the guard cannot read: gh pr
 // update-branch, whose head it reads, is the way.
+const GQL_PROTECTION = /\b(create|update|delete)(RepositoryRuleset|BranchProtectionRule)\b/i;
 const API_REPO_WRITE = /^repos\/([^/\s?]+)\/([^/\s?]+)\/(merges|transfer|contents)(?:[/?]|$)/i;
 const API_TARGET = /^repos\/([^/\s?]+)\/([^/\s?]+)(?:\/(pulls|issues)\/(\d+)(\/lock)?)?\/?(?:\?.*)?$/;
 const GQL_REFUSED = /\b(mergePullRequest|closePullRequest|reopenPullRequest|enablePullRequestAutoMerge|lockLockable|unlockLockable|deleteRepository|archiveRepository|mergeBranch|enqueuePullRequest|createCommitOnBranch|closeIssue|reopenIssue|updatePullRequestBranch)\b/i;
+
+// A write to a ruleset. A new ruleset only adds limits, since GitHub applies every active one, so the
+// lead may create one on an --own-repo. Changing or deleting one can take limits away, and any other
+// repo's, and an organisation's, are the human's. The body is read here, before the command runs, so
+// the call has to be the whole command line, word for word: anything beside it could rewrite the file
+// first, and any other flag could change what is sent.
+const HOW_TO_PROTECT = "the lead adds a ruleset to one of the factory's own repos as " +
+  "`gh api -X POST repos/<owner>/<repo>/rulesets --input </absolute/path.json>`, alone on its command line";
+const RULESET_CREATE = /^gh api (?:-X|--method) POST \/?repos\/([\w.-]+\/[\w.-]+)\/rulesets --input (\/[\w.@+/-]+)$/;
+function checkRuleset(args: string[], ctx: GuardContext): void {
+  const p = parseGh("api", args);
+  const method = (last(p, "method") ?? (fieldsOf(p).length || last(p, "input") !== undefined ? "POST" : "GET")).toUpperCase();
+  if (method === "GET" || method === "HEAD" || !p.pos.some((e) => /\/rulesets(?:[/?]|$)/i.test(e))) return;
+  if (ctx.role !== "lead") refuse("writing a ruleset is the lead's, and only as a new one on one of the factory's own repos");
+  if (method !== "POST") refuse(`a ${method} of a ruleset can take protection away, so it is the human's; ${HOW_TO_PROTECT}`);
+  const m = RULESET_CREATE.exec((ctx.line ?? "").trim());
+  if (!m) return refuse(`the guard cannot tell what this ruleset call sends; ${HOW_TO_PROTECT}`);
+  const repo = m[1] as string;
+  const file = m[2] as string;
+  if (!ctx.ownRepos.some((r) => r.toLowerCase() === repo.toLowerCase())) refuse(`the rulesets of ${repo} are the human's: it is not one of the factory's own repos`);
+  let body: unknown;
+  try {
+    // a regular file only: /dev/stdin is one thing here and another for gh
+    if (!statSync(file).isFile() || /^\/(dev|proc)\//.test(file)) throw new Error("not a file");
+    body = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return refuse(`the guard cannot read ${file} as JSON, so it cannot tell what the ruleset does`);
+  }
+  const b = (body !== null && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  if (b.enforcement !== "active") refuse(`the ruleset in ${file} must have "enforcement": "active"`);
+  if (b.target !== "branch") refuse(`the ruleset in ${file} must have "target": "branch"`);
+  if (b.bypass_actors !== undefined && !(Array.isArray(b.bypass_actors) && b.bypass_actors.length === 0))
+    refuse(`the ruleset in ${file} must let nobody past it: "bypass_actors": []`);
+}
+
 function checkApiProtect(args: string[], ctx: GuardContext): void {
+  checkRuleset(args, ctx);
   const a = apiCall(args);
   if (a.method === "GET" || a.method === "HEAD") return;
   const ep = a.endpoint.replace(/^https?:\/\/[^/]+/, "").replace(/^\/+/, "");
@@ -1299,6 +1339,8 @@ function checkApiProtect(args: string[], ctx: GuardContext): void {
     // only a mutation writes: a query, or the {...} shorthand, may name a mutation and change nothing
     if (queries.some((q) => /\bmutation\b/.test(q) && (GQL_REFUSED.test(q) || (/\bupdate(PullRequest|Issue)\b/i.test(q) && /\bstate\b/i.test(q)))))
       refuse("merging, closing, locking, deleting or updating a PR's branch through GraphQL is not allowed; use gh pr merge, gh pr close or gh pr update-branch");
+    if (queries.some((q) => /\bmutation\b/.test(q) && GQL_PROTECTION.test(q)))
+      refuse(`writing a ruleset or a branch protection rule through GraphQL is not allowed; ${HOW_TO_PROTECT}`);
     return;
   }
   const own = (repo: string) => ctx.ownRepos.some((r) => r.toLowerCase() === repo.toLowerCase());
@@ -2791,7 +2833,7 @@ export function commentVerdict(cmd: string): string | null {
 export function verdict(cmd: string, ctx: GuardContext): string | null {
   startLookups();
   try {
-    checkCommand(cmd, ctx);
+    checkCommand(cmd, { ...ctx, line: cmd });
     return null;
   } catch (e) {
     return e instanceof Refused ? e.message : `the guard failed (${(e as Error).message})`;
