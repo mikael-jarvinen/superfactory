@@ -167,6 +167,8 @@ colleague_review = true                   # false where nobody reviews as a coll
                                           # prompt is the workspace's prompts/queue.md;
                                           # examples/prompts/ has one to start from. The round
                                           # has no model: it tells the lead its alarming lines.
+# scheduled = false                       # no scheduled jobs at all: `factory schedule install` installs
+#                                         # none and removes any, and the doctor asks for none
 queue_every_minutes = 15                  # how often the queue watcher reads the tracker: a number
                                           # that divides 60, or whole hours that divide 24. No queue
                                           # watcher runs when tracker.kind is "none".

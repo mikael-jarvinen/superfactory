@@ -9,7 +9,7 @@ import { ListingTimedOut } from "../remote.js";
 import { claudeEnv, claudeScoped, scopeCheck } from "../scope.js";
 import { CAPABILITIES } from "./capabilities.js";
 import { renderSettings } from "../settings.js";
-import { die, MAX_OUTPUT, run } from "../util.js";
+import { die, MAX_OUTPUT, run, squash } from "../util.js";
 import type { AgentBackend, LaunchSpec } from "./backend.js";
 
 // The tool a Claude session sends messages with.
@@ -123,6 +123,24 @@ function launchArgs(spec: LaunchSpec): string[] {
   return args;
 }
 
+// `claude --bg` says "backgrounded" and exits 0 before the session has read its own flags, and one that
+// dies there has no log for `claude logs` to print. Its reason is in its state file: state, detail
+// and, for a session that waits on a person, needs.
+function whyNot(id: string, here: boolean): string {
+  const file = join(claudeConfigDir(), "jobs", id, "state.json");
+  const look = `Look in ${file}${here ? "" : " there"} for the reason, or run \`claude logs ${id}\`${here ? "" : " there"}.`;
+  if (!here || !/^\w+$/.test(id)) return look;
+  try {
+    const s = JSON.parse(readFileSync(file, "utf8")) as { state?: unknown; detail?: unknown; needs?: unknown };
+    const said = [s.needs, s.detail].find((x): x is string => typeof x === "string" && x.trim() !== "");
+    if (!said) return look;
+    const old = /unknown option/.test(said) ? " Claude Code is too old for the factory: run `claude update`, then `factory doctor`." : "";
+    return `Claude Code says it is ${typeof s.state === "string" ? s.state : "not running"}: ${squash(said, 300)} (${file}).${old}`;
+  } catch {
+    return look;
+  }
+}
+
 export const claudeBackend = {
   name: "claude",
   ...CAPABILITIES.claude,
@@ -138,7 +156,7 @@ export const claudeBackend = {
     scoped(["stop", id]);
     if (remove) scoped(["rm", id]);
   },
-  logsHint: (id) => `\`claude logs ${id}\``,
+  whyNot,
   sessions(includeDone = false) {
     const r = scoped(["agents", "--json", ...(includeDone ? ["--all"] : [])], LISTING_TIMEOUT_MS);
     if (r.status === 124) throw new ListingTimedOut(`\`claude agents --json\` did not answer in ${LISTING_TIMEOUT_MS / 1000} s`);

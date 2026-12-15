@@ -9,7 +9,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, relative, sep } from "node:path";
 import { boardPid } from "./board/server.js";
 import { agyBin, agySettingsFile } from "./backends/agy-store.js";
@@ -22,6 +22,8 @@ import { checks as schedulerChecks } from "./scheduler/index.js";
 import { TEMPLATES_DIR, templateNames } from "./settings.js";
 import { stackDoctor } from "./stacks/engine.js";
 import { trackerOf } from "./tracker/read.js";
+import { roleOf } from "./launch.js";
+import { claudeBackend } from "./backends/claude.js";
 import { ask, probe, Unreachable } from "./remote.js";
 import { SCOPE } from "./scope.js";
 import { allRecs, COLLEAGUE_REVIEW_OFF, stranded, usesState } from "./state.js";
@@ -29,7 +31,7 @@ import { repoTransport } from "./transport.js";
 import { local } from "./transport.js";
 import { promptPath } from "./watchers/job.js";
 import type { Workspace } from "./workspace.js";
-import { run } from "./util.js";
+import { run, squash } from "./util.js";
 import { type Check, okIf } from "./check.js";
 
 export const line = (c: Check) =>
@@ -75,6 +77,51 @@ const shown = (ws: Workspace, p: string) => (p.startsWith(ws.dir + sep) ? relati
 
 // ---------------------------------------------------------------- the machine
 
+// `claude auth status` reads the stored login and says loggedIn for one that expired and can no
+// longer be refreshed, so the login is used: one word from the smallest model, with no tools, no
+// hooks and no session kept, for a small fraction of a cent.
+const LOGIN_TIMEOUT_S = 60;
+function claudeLogin(claude: string): Check {
+  const what = "claude's login works (it answered a one-word prompt)";
+  const r = run(claude, ["-p", "--model", "haiku", "--tools", "", "--no-session-persistence", "--strict-mcp-config", "--settings", '{"disableAllHooks":true}',
+    "--system-prompt", "Reply with the word ok.", "ok?"], { cwd: tmpdir(), input: "", timeout: LOGIN_TIMEOUT_S * 1000 });
+  if (r.status === 0) return { status: "ok", what };
+  if (r.status === 124) return { status: "unchecked", what: `whether claude's login works: it is stored, and a one-word prompt got no answer in ${LOGIN_TIMEOUT_S} s` };
+  const said = squash(r.stdout.trim() || r.stderr.trim(), 200) || `exit ${r.status}`;
+  return { status: "missing", what: `claude's login works; a one-word prompt failed: ${said}`, fix: /log ?in|auth|expired/i.test(said) ? "claude auth login" : "run `claude -p hi` and fix what it says" };
+}
+
+// The flags a start passes are checked against the claude that is installed. `claude --bg` with one
+// it does not know still says "backgrounded", and the session dies after it. claude names the first
+// flag it does not know and starts nothing, so a last flag no claude knows makes this safe: it is
+// the one named when every other is known.
+const PROBE = "--factory-doctor-probe";
+// 2.1.221 is the first to know --autocompact, the newest of those flags.
+const UPDATE = "claude update, to 2.1.221 or later";
+function claudeFlags(ws: Workspace, claude: string): Check {
+  const flags = new Map<string, string[]>();
+  for (const a of ws.config.agents) {
+    if (a.host || a.backend !== "claude") continue;
+    const role = roleOf(ws, a);
+    const args = claudeBackend.launchArgs({
+      name: a.name, role: a.role, prompt: "", appendixPath: "x", settings: "{}", addDirs: ["."], ...(a.remoteControl ? { remoteControl: a.name } : {}),
+      ...(a.mcpConfig ?? role.mcpConfig ? { mcpConfig: "{}" } : {}), model: role.model, effort: role.effort, autocompact: role.autocompact, permissionMode: role.permissionMode,
+    });
+    // every flag but --bg, which would start the session, takes the one value after it
+    args.forEach((f, i) => { if (f.startsWith("--") && f !== "--bg") flags.set(f, [f, args[i + 1] as string]); });
+  }
+  const unknown: string[] = [];
+  for (;;) {
+    const r = run(claude, [...[...flags.values()].flat(), PROBE], { cwd: tmpdir(), input: "", timeout: 20_000 });
+    const named = /unknown option '([^']+)'/.exec(r.stderr + r.stdout)?.[1];
+    if (named === PROBE) break;
+    if (!named || !flags.delete(named)) return { status: "unchecked", what: `whether claude knows the flags the factory starts sessions with: ${squash(r.stderr.trim() || r.stdout.trim(), 200) || `exit ${r.status}`}` };
+    unknown.push(named);
+  }
+  const ver = out(claude, ["--version"])?.split(" ")[0];
+  return { status: okIf(!unknown.length), what: `claude${ver ? ` ${ver}` : ""} knows the flags the factory starts sessions with${unknown.length ? `, but not ${unknown.join(", ")}` : ""}`, fix: UPDATE };
+}
+
 function tools(ws: Workspace): Check[] {
   const checks: Check[] = [];
   const node = process.versions.node;
@@ -107,14 +154,16 @@ function tools(ws: Workspace): Check[] {
       } catch {
         loggedIn = false;
       }
-      checks.push({ status: okIf(loggedIn), what: "claude logged in", fix: "claude auth login" });
+      checks.push(loggedIn ? claudeLogin(claude) : { status: "missing", what: "claude logged in", fix: "claude auth login" });
+      checks.push(claudeFlags(ws, claude));
       let lists = false;
       try {
-        lists = Array.isArray(local.sessions());
+        // with the ended ones, as a start asks for them
+        lists = Array.isArray(local.sessions(true));
       } catch {
         lists = false;
       }
-      checks.push({ status: okIf(lists), what: "claude agents --json, which lists background sessions", fix: scoped ? "claude update" : "fix the systemd-run scope above first" });
+      checks.push({ status: okIf(lists), what: "claude agents --json, which lists background sessions", fix: scoped ? UPDATE : "fix the systemd-run scope above first" });
     }
   }
 

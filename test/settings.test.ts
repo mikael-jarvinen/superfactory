@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { closeSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { inboxLock } from "../src/board/inbox.js";
@@ -107,6 +107,36 @@ test("a builder's tracker hook catches Jira writes on the new connector and the 
   const reads = ["searchJiraIssuesUsingJql", "getJiraIssue", "listJiraIssueComments", "getConfluenceContent",
     "searchConfluence", "executeRead", "discover", "search", "atlassianUserInfo", "getAccessibleAtlassianResources"];
   for (const r of reads) assert.ok(!matches(`mcp__claude_ai_Atlassian_MCP__${r}`), r);
+});
+
+// A session has its human's own connectors whatever the workspace's tracker is.
+test("nobody but the lead writes to Jira when the tracker is none, or local, either", () => {
+  for (const tracker of ['kind = "none"', 'kind = "local"\n[[tracker.projects]]\nkey = "RPE"']) {
+    const dir = tempWorkspace(TOML.replace(/\[tracker\][\s\S]*$/, `[tracker]\n${tracker}\n`));
+    after(() => rmSync(dir, { recursive: true, force: true }));
+    const blocked = (name: string) => render(dir, name).hooks.PreToolUse?.some((e) => e.matcher?.startsWith("mcp__") && new RegExp(e.matcher).test("mcp__claude_ai_Atlassian_MCP__editJiraIssue") && / no-side-channels /.test(e.hooks[0]?.command ?? ""));
+    assert.deepEqual(["bea", "rae", "ada"].map(blocked), [true, true, false], tracker);
+  }
+});
+
+// The rule once sat in a workspace's own settings under one folder name, and protected nothing in a
+// workspace with another.
+test("the lead may not edit the state store, wherever the workspace is, and only the lead's settings say so", () => {
+  const dir = tempWorkspace(TOML.replace("[tracker]", `[roles.assistant]
+cwd = "assistants"
+settings = "lead"
+
+[[agents]]
+name = "val"
+role = "assistant"
+
+[tracker]`));
+  const link = `${dir}-link`;
+  symlinkSync(dir, link);
+  after(() => { rmSync(link, { force: true }); rmSync(dir, { recursive: true, force: true }); });
+  assert.deepEqual(render(dir, "ada").permissions?.deny, [`Edit(/${join(dir, "state")}/**)`]);
+  assert.deepEqual(render(link, "ada").permissions?.deny?.at(-1), `Edit(/${join(dir, "state")}/**)`, "through a link, the real place is named too");
+  for (const name of ["val", "bea"]) assert.equal(render(dir, name).permissions?.deny, undefined, name);
 });
 
 // A builder's tests can need what its PATH lacks, such as java for the Firebase emulators. A

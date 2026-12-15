@@ -182,8 +182,8 @@ export function launch(ws: Workspace, agent: Agent, cwd: string, prompt: string,
   if (s instanceof Unreachable) throw new Unreachable(s.host, s.why, `${agent.name} was started (launch id ${sid}), and then ${s.message}`);
   if (!s) {
     const there = agent.host ? ` on host ${t.where}` : "";
-    const also = agent.host ? ` there, and \`factory doctor\` for whether ${t.where} answers` : "";
-    die(`${agent.name} did not appear in ${backendFor(agent).listing}${there} within ${Math.round(waitS)}s (launch id ${sid}). Check ${backendFor(agent).logsHint(sid)}${also}.`);
+    const also = agent.host ? ` \`factory doctor\` says whether ${t.where} answers.` : "";
+    die(`${agent.name} did not appear in ${backendFor(agent).listing}${there} within ${Math.round(waitS)}s (launch id ${sid}). ${backendFor(agent).whyNot(sid, !agent.host)}${also}`);
   }
   // The agent's ended rows go once a start is up (stopped.ts); a caller with a deadline (the hook's
   // wake) has no time for the listing and the removals, and leaves them to the next start.

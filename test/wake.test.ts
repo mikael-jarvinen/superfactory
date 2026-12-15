@@ -128,7 +128,19 @@ test("the wake hook blocks the send, saying why, when the recipient does not sta
   writeFileSync(join(ws, "bg-unlisted"), "");
   r = wakeHook(ws, "rae", ["--wait-seconds", "1"]);
   assert.equal(r.status, 2);
-  assert.match(r.stderr, /rae is off and did not start: rae did not appear in `claude agents` within 1s \(launch id new1\)\. Check `claude logs new1`\. Try/);
+  assert.match(r.stderr, /rae is off and did not start: rae did not appear in `claude agents` within 1s \(launch id new1\)\. Look in \S+\/jobs\/new1\/state\.json for the reason, or run `claude logs new1`\. Try/);
+
+  // what claude left of a session that died before it read its flags, and of one waiting for a login
+  const why = (id: string, state: object) => {
+    const dir = join(process.env.CLAUDE_CONFIG_DIR as string, "jobs", id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "state.json"), JSON.stringify(state));
+    return wakeHook(ws, "rae", ["--wait-seconds", "1"]).stderr;
+  };
+  assert.match(why("new2", { state: "failed", detail: "exit 1 before init — error: unknown option '--autocompact'", tempo: "idle" }),
+    /Claude Code says it is failed: exit 1 before init — error: unknown option '--autocompact' \(\S+\/jobs\/new2\/state\.json\)\. Claude Code is too old for the factory: run `claude update`, then `factory doctor`\. Try/);
+  assert.match(why("new3", { state: "blocked", detail: "Login expired", needs: "login required — run /login · Login expired" }),
+    /Claude Code says it is blocked: login required — run \/login · Login expired \(\S+\)\. Try/);
 });
 test("the wake hook lets the send through when the workspace does not load or the event is not JSON, and says so", () => {
   const { ws } = fakeFleet();

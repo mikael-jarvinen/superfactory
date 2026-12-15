@@ -228,7 +228,7 @@ export const antigravityBackend: AgentBackend = {
   },
   deliver,
   setModel,
-  logsHint: (id) => `the supervisor's log, ${join(sessionDir(id), "supervisor.log")}`,
+  whyNot: (id) => `Check the supervisor's log, ${join(sessionDir(id), "supervisor.log")}.`,
   transcriptsDir,
   projectDir,
   transcriptAt,

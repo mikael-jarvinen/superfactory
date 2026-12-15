@@ -3,7 +3,7 @@
 import type { Check } from "../check.js";
 import { alive, stampMatches } from "../stacks/process.js";
 import type { Workspace } from "../workspace.js";
-import { type Calendar, jobs } from "./launchd.js";
+import { type Calendar, jobs, UNSCHEDULED } from "./launchd.js";
 import { type JobRun, type SchedulerState, readState, stateFile } from "./state.js";
 
 // The first minute strictly after `after` whose local wall clock matches a calendar. Minutes
@@ -46,6 +46,7 @@ export const FIX = "systemctl --user restart factory-scheduler, which reads conf
 // For the doctor: the daemon is up and has every job config asks for, and none it does not.
 export function checks(ws: Workspace): Check[] {
   const s = readState(ws);
+  if (!ws.config.watchers.scheduled && !daemonAlive(s)) return [{ status: "ok", what: `no scheduled jobs: ${UNSCHEDULED}` }];
   if (!daemonAlive(s)) return [{ status: "missing", what: `the scheduler, which runs the watchers' jobs (no fresh ${stateFile(ws)})`, fix: "systemctl --user start factory-scheduler" }];
   const want = jobs(ws);
   const out: Check[] = want.map((j) => (s.jobs[j.label] ? { status: "ok", what: `scheduler job ${j.label}` } : { status: "missing", what: `scheduler job ${j.label}`, fix: FIX }));
@@ -57,6 +58,7 @@ export function checks(ws: Workspace): Check[] {
 // For the round and `schedule status`: one line per job.
 export function loaded(ws: Workspace): string[] {
   const s = readState(ws);
+  if (!ws.config.watchers.scheduled) return [`  no jobs: ${UNSCHEDULED}`];
   if (!daemonAlive(s)) return ["  scheduler NOT RUNNING -- systemctl --user status factory-scheduler"];
   return jobs(ws).map((j) => {
     const r = s.jobs[j.label];
