@@ -54,6 +54,18 @@ export function claudeCall(name: string, args: Record<string, unknown>, mcp: rea
     if (server === null || !mcp.includes(server)) return { refused: `${name} on ${server ?? "no server"}, which is not an MCP server ${given(mcp)}` };
     return name === "list_resources" ? { tool_name: "ListMcpResourcesTool", tool_input: { server } } : { tool_name: "ReadMcpResourceTool", tool_input: { server, uri: args.Uri } };
   }
+  // agy 1.6.4 invokes MCP tools via the generic `call_mcp_tool` wrapper (kind: "execute")
+  // with `{ ServerName, ToolName, Arguments }` instead of `mcp_<server>_<tool>` (kind: "other").
+  if (name === "call_mcp_tool") {
+    if (server === null || !mcp.includes(server)) return { refused: `${name} on ${server ?? "no server"}, which is not an MCP server ${given(mcp)}` };
+    const tool = str(args.ToolName);
+    if (tool === null) return { refused: `${name} on ${server} names no tool to check` };
+    const rawArgs = args.Arguments;
+    if (rawArgs !== undefined && rawArgs !== null && (typeof rawArgs !== "object" || Array.isArray(rawArgs))) {
+      return { refused: `${name} on ${server}/${tool} has non-object Arguments` };
+    }
+    return { tool_name: `mcp__${claudeKey(server)}__${tool}`, tool_input: (rawArgs ?? {}) as Record<string, unknown> };
+  }
   if (name.startsWith("mcp_")) {
     let best: { server: string; prefix: string } | undefined;
     for (const m of mcp) {
@@ -202,7 +214,7 @@ const isMcp = (t: string) => t.startsWith("mcp__") || t === "ListMcpResourcesToo
 const KIND_TOOLS: Record<string, (t: string) => boolean> = {
   edit: (t) => t === "Write" || t === "Edit",
   delete: (t) => t === "Edit",
-  execute: (t) => t === "Bash",
+  execute: (t) => t === "Bash" || isMcp(t),
   fetch: (t) => t === "WebFetch" || t === "WebSearch",
   other: (t) => isMcp(t) || t === "AskUserQuestion",
   read: (t) => t === "Read" || t === "Grep" || isMcp(t),

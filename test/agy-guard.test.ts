@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { agyHook, agyHookMissing, agyHooksFile, check, claudeCall, ensureAgyHook, HOOK_LOG_ENV, hookDecisions, loadRules, MCP_ENV, PROJECT_ENV, ruling, RULES_ENV } from "../src/backends/agy-guard.js";
+import { agyHook, agyHookMissing, agyHooksFile, BUILTIN_MCP_ENV, check, claudeCall, ensureAgyHook, HOOK_LOG_ENV, hookDecisions, loadRules, MCP_ENV, PROJECT_ENV, ruling, RULES_ENV } from "../src/backends/agy-guard.js";
 import { MARKER } from "../src/gate/comment.js";
 import { launchSpec } from "../src/launch.js";
 import { openWorkspace } from "../src/workspace.js";
@@ -108,6 +108,89 @@ test("MCP calls are judged by the role's servers and the hooks a Claude session 
   const rr = { ...r.rules, mcp: ["github"] };
   assert.match(ruling(rr, "other", mcp("mcp_github_add_issue_comment", { owner: "acme", repo: "web", issue_number: 1, body: `${MARKER} hi` }), r.ws)!, /writes to GitHub, and this session may only read/);
   assert.equal(ruling(rr, "read", mcp("mcp_github_get_file_contents", { owner: "acme", repo: "web", path: "a" }), r.ws), null);
+});
+
+test("agy 1.6.4 call_mcp_tool wrapper (kind: execute) maps to Claude MCP calls and obeys all rules", () => {
+  const callMcp = (ServerName: unknown, ToolName: unknown, Arguments?: unknown) => ({
+    name: "call_mcp_tool",
+    args: { ServerName, ToolName, ...(Arguments !== undefined ? { Arguments } : {}) },
+  });
+
+  // claudeCall mapping: valid servers (including hyphens and dots), omitted/null Arguments
+  assert.deepEqual(
+    claudeCall("call_mcp_tool", { ServerName: "factory", ToolName: "SendMessage", Arguments: { to: "niilo", message: "hi" } }, ["factory"]),
+    { tool_name: "mcp__factory__SendMessage", tool_input: { to: "niilo", message: "hi" } },
+  );
+  assert.deepEqual(
+    claudeCall("call_mcp_tool", { ServerName: "factory", ToolName: "ListAgents" }, ["factory"]),
+    { tool_name: "mcp__factory__ListAgents", tool_input: {} },
+  );
+  assert.deepEqual(
+    claudeCall("call_mcp_tool", { ServerName: "home-assistant", ToolName: "GetLiveContext", Arguments: null }, ["home-assistant"]),
+    { tool_name: "mcp__home-assistant__GetLiveContext", tool_input: {} },
+  );
+  assert.deepEqual(
+    claudeCall("call_mcp_tool", { ServerName: "my.server", ToolName: "navigate", Arguments: { url: "https://x" } }, ["my.server"]),
+    { tool_name: "mcp__my_server__navigate", tool_input: { url: "https://x" } },
+  );
+
+  // claudeCall refusals: unauthorized/missing/non-string ServerName, missing/non-string ToolName, non-object Arguments
+  assert.match((claudeCall("call_mcp_tool", { ServerName: "slack", ToolName: "post", Arguments: {} }, ["factory"]) as { refused: string }).refused, /not an MCP server this role is given \(factory\)/);
+  assert.match((claudeCall("call_mcp_tool", { ServerName: "slack", ToolName: "post", Arguments: {} }, []) as { refused: string }).refused, /it is given none/);
+  assert.match((claudeCall("call_mcp_tool", { ServerName: "", ToolName: "post", Arguments: {} }, ["factory"]) as { refused: string }).refused, /on no server/);
+  assert.match((claudeCall("call_mcp_tool", { ServerName: 123, ToolName: "post", Arguments: {} }, ["factory"]) as { refused: string }).refused, /on no server/);
+  assert.match((claudeCall("call_mcp_tool", { ServerName: "factory", ToolName: "" }, ["factory"]) as { refused: string }).refused, /names no tool to check/);
+  assert.match((claudeCall("call_mcp_tool", { ServerName: "factory" }, ["factory"]) as { refused: string }).refused, /names no tool to check/);
+  assert.match((claudeCall("call_mcp_tool", { ServerName: "factory", ToolName: 42 }, ["factory"]) as { refused: string }).refused, /names no tool to check/);
+  assert.match((claudeCall("call_mcp_tool", { ServerName: "factory", ToolName: "ListAgents", Arguments: "bad" }, ["factory"]) as { refused: string }).refused, /non-object Arguments/);
+  assert.match((claudeCall("call_mcp_tool", { ServerName: "factory", ToolName: "ListAgents", Arguments: [] }, ["factory"]) as { refused: string }).refused, /non-object Arguments/);
+
+  // ruling() with kind: "execute" — deny rules
+  for (const deny of ["mcp__my_server__*", "mcp__my_server", "mcp__my_server__navigate"]) {
+    assert.match(
+      ruling({ file: "/x/settings.json", deny: [deny], hooks: [], mcp: ["my.server"] }, "execute", callMcp("my.server", "navigate", {}), "/")!,
+      new RegExp(`denies it: ${deny.replace("*", "\\*")}$`),
+      deny,
+    );
+  }
+  assert.equal(
+    ruling({ file: "/x/settings.json", deny: ["mcp__my_server__other", "mcp__my"], hooks: [], mcp: ["my.server"] }, "execute", callMcp("my.server", "navigate", {}), "/"),
+    null,
+  );
+
+  // ruling() with kind: "execute" — builder hooks and server allowlist
+  const { ws, rules } = rendered("bea", "builder", "build");
+  assert.equal(ruling(rules, "execute", callMcp("playwright", "browser_navigate", { url: "http://localhost:3000" }), ws), null);
+  assert.match(ruling(rules, "execute", callMcp("github", "add_issue_comment", { owner: "acme", repo: "web", issue_number: 1, body: "hi" }), ws)!, /read as the human's own/);
+  assert.equal(ruling(rules, "execute", callMcp("github", "add_issue_comment", { owner: "acme", repo: "web", issue_number: 1, body: `${MARKER} hi` }), ws), null);
+  assert.match(ruling(rules, "execute", callMcp("github", "merge_pull_request", { owner: "acme", repo: "web", pullNumber: 1 }), ws)!, /guard/);
+  assert.match(ruling(rules, "execute", callMcp("slack", "send_message", { text: "x" }), ws)!, /not an MCP server/);
+
+  // non-MCP execute calls with unknown names or mismatched tools are still denied
+  assert.match(ruling(rules, "execute", { name: "unknown_tool", args: {} }, ws)!, /execute call that names nothing the rules can check/);
+  assert.match(ruling(rules, "execute", { name: "write_file", args: { Path: "a.txt", Content: "x" } }, ws)!, /agy names write_file, which the rules have nothing for/);
+
+  // reviewer readonly guard still refuses GitHub writes via call_mcp_tool and allows reads
+  const r = rendered("rae", "reviewer");
+  const rr = { ...r.rules, mcp: ["github"] };
+  assert.match(ruling(rr, "execute", callMcp("github", "add_issue_comment", { owner: "acme", repo: "web", issue_number: 1, body: `${MARKER} hi` }), r.ws)!, /writes to GitHub, and this session may only read/);
+  assert.equal(ruling(rr, "execute", callMcp("github", "get_file_contents", { owner: "acme", repo: "web", path: "a" }), r.ws), null);
+
+  // agyHook() also enforces rules on call_mcp_tool
+  const mcpFile = join(ws, "settings/mcp.json");
+  const env = { [RULES_ENV]: rules.file, [PROJECT_ENV]: ws, [MCP_ENV]: mcpFile, [BUILTIN_MCP_ENV]: "" };
+  const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  try {
+    Object.assign(process.env, env);
+    const ev = (args: unknown) => JSON.stringify({ toolCall: { id: "c1", name: "call_mcp_tool", args }, cwd: ws });
+    assert.match(JSON.parse(agyHook([], ev({ ServerName: "github", ToolName: "add_issue_comment", Arguments: { owner: "acme", repo: "web", issue_number: 1, body: "hi" } })).stdout!).reason, /read as the human's own/);
+    assert.deepEqual(agyHook([], ev({ ServerName: "github", ToolName: "add_issue_comment", Arguments: { owner: "acme", repo: "web", issue_number: 1, body: `${MARKER} hi` } })), { code: 0 });
+    assert.match(JSON.parse(agyHook([], ev({ ServerName: "slack", ToolName: "post", Arguments: {} })).stdout!).reason, /not an MCP server/);
+  } finally {
+    for (const [k, v] of Object.entries(saved))
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+  }
 });
 
 test("a reviewer's deny rules hold agy's commands and writes", () => {
