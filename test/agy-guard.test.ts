@@ -134,6 +134,47 @@ test("agy 1.6.4 call_mcp_tool wrapper (kind: execute) maps to Claude MCP calls a
     { tool_name: "mcp__my_server__navigate", tool_input: { url: "https://x" } },
   );
 
+  // ACP title fallback ("MCP Tool <ToolName>") when `name` is omitted, including tool names
+  // containing fetch/url/move/rename that must not trip the heuristic regexes
+  assert.deepEqual(
+    claudeCall("MCP Tool SendMessage", { ServerName: "factory", ToolName: "SendMessage", Arguments: { to: "niilo", message: "hi" } }, ["factory"]),
+    { tool_name: "mcp__factory__SendMessage", tool_input: { to: "niilo", message: "hi" } },
+  );
+  assert.deepEqual(
+    claudeCall("MCP Tool fetch_url", { ServerName: "browser", ToolName: "fetch_url", Arguments: { target: "https://x" } }, ["browser"]),
+    { tool_name: "mcp__browser__fetch_url", tool_input: { target: "https://x" } },
+  );
+  assert.deepEqual(
+    claudeCall("MCP Tool move_or_rename", { ServerName: "drive", ToolName: "move_or_rename", Arguments: { id: "1", name: "b" } }, ["drive"]),
+    { tool_name: "mcp__drive__move_or_rename", tool_input: { id: "1", name: "b" } },
+  );
+  assert.match(
+    (claudeCall("MCP Tool SendMessage", { ServerName: "slack", ToolName: "SendMessage", Arguments: {} }, ["factory"]) as { refused: string }).refused,
+    /not an MCP server this role is given \(factory\)/,
+  );
+  assert.equal(
+    ruling({ file: "/x/settings.json", deny: [], hooks: [], mcp: ["factory"] }, "execute", { name: "MCP Tool SendMessage", args: { ServerName: "factory", ToolName: "SendMessage", Arguments: { to: "niilo", message: "hi" } } }, "/"),
+    null,
+  );
+  assert.match(
+    ruling({ file: "/x/settings.json", deny: ["mcp__factory__SendMessage"], hooks: [], mcp: ["factory"] }, "execute", { name: "MCP Tool SendMessage", args: { ServerName: "factory", ToolName: "SendMessage", Arguments: { to: "niilo", message: "hi" } } }, "/")!,
+    /denies it: mcp__factory__SendMessage$/,
+  );
+
+  // extraneous top-level Command / CommandLine must not misclassify an MCP wrapper call as Bash
+  assert.deepEqual(
+    claudeCall("call_mcp_tool", { ServerName: "factory", ToolName: "SendMessage", Arguments: { to: "niilo" }, CommandLine: "echo hi" }, ["factory"]),
+    { tool_name: "mcp__factory__SendMessage", tool_input: { to: "niilo" } },
+  );
+  assert.match(
+    (claudeCall("call_mcp_tool", { ServerName: "slack", ToolName: "post", Arguments: {}, Command: "ls" }, ["factory"]) as { refused: string }).refused,
+    /not an MCP server/,
+  );
+  assert.match(
+    ruling({ file: "/x/settings.json", deny: [], hooks: [], mcp: ["factory"] }, "execute", { name: "MCP Tool post", args: { ServerName: "slack", ToolName: "post", Arguments: {}, CommandLine: "ls" } }, "/")!,
+    /not an MCP server/,
+  );
+
   // claudeCall refusals: unauthorized/missing/non-string ServerName, missing/non-string ToolName, non-object Arguments
   assert.match((claudeCall("call_mcp_tool", { ServerName: "slack", ToolName: "post", Arguments: {} }, ["factory"]) as { refused: string }).refused, /not an MCP server this role is given \(factory\)/);
   assert.match((claudeCall("call_mcp_tool", { ServerName: "slack", ToolName: "post", Arguments: {} }, []) as { refused: string }).refused, /it is given none/);
@@ -178,7 +219,7 @@ test("agy 1.6.4 call_mcp_tool wrapper (kind: execute) maps to Claude MCP calls a
 
   // agyHook() also enforces rules on call_mcp_tool
   const mcpFile = join(ws, "settings/mcp.json");
-  const env = { [RULES_ENV]: rules.file, [PROJECT_ENV]: ws, [MCP_ENV]: mcpFile, [BUILTIN_MCP_ENV]: "" };
+  const env = { [RULES_ENV]: rules.file, [PROJECT_ENV]: ws, [MCP_ENV]: mcpFile, [BUILTIN_MCP_ENV]: "", [HOOK_LOG_ENV]: "" };
   const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
   try {
     Object.assign(process.env, env);

@@ -45,18 +45,13 @@ export const INTERNAL_TOOLS = new Set([
 // agy's call as the Claude tool that does the same, a refusal, or null for no counterpart, by name
 // and arguments (the hook gets no kind). agy 1.5.19 has no move, delete or URL-reading tool.
 export function claudeCall(name: string, args: Record<string, unknown>, mcp: readonly string[] = []): ClaudeCall | { refused: string } | null {
-  const command = str(args.CommandLine) ?? str(args.Command);
-  if (command !== null) return { tool_name: "Bash", tool_input: { command } };
-  if (name === "ask_question") return { tool_name: "AskUserQuestion", tool_input: args };
-  if (name === "search_web") return { tool_name: "WebSearch", tool_input: { query: args.query } };
   const server = str(args.ServerName);
-  if (name === "list_resources" || name === "read_resource") {
-    if (server === null || !mcp.includes(server)) return { refused: `${name} on ${server ?? "no server"}, which is not an MCP server ${given(mcp)}` };
-    return name === "list_resources" ? { tool_name: "ListMcpResourcesTool", tool_input: { server } } : { tool_name: "ReadMcpResourceTool", tool_input: { server, uri: args.Uri } };
-  }
   // agy 1.6.4 invokes MCP tools via the generic `call_mcp_tool` wrapper (kind: "execute")
   // with `{ ServerName, ToolName, Arguments }` instead of `mcp_<server>_<tool>` (kind: "other").
-  if (name === "call_mcp_tool") {
+  // ACP `tool_call` / `session/request_permission` may omit `name` and pass `title: "MCP Tool <ToolName>"`.
+  // Checked before the Command/CommandLine sniff so an extraneous top-level Command/CommandLine
+  // cannot misclassify an MCP call as Bash under KIND_TOOLS.execute.
+  if (name === "call_mcp_tool" || name.startsWith("MCP Tool ")) {
     if (server === null || !mcp.includes(server)) return { refused: `${name} on ${server ?? "no server"}, which is not an MCP server ${given(mcp)}` };
     const tool = str(args.ToolName);
     if (tool === null) return { refused: `${name} on ${server} names no tool to check` };
@@ -65,6 +60,14 @@ export function claudeCall(name: string, args: Record<string, unknown>, mcp: rea
       return { refused: `${name} on ${server}/${tool} has non-object Arguments` };
     }
     return { tool_name: `mcp__${claudeKey(server)}__${tool}`, tool_input: (rawArgs ?? {}) as Record<string, unknown> };
+  }
+  const command = str(args.CommandLine) ?? str(args.Command);
+  if (command !== null) return { tool_name: "Bash", tool_input: { command } };
+  if (name === "ask_question") return { tool_name: "AskUserQuestion", tool_input: args };
+  if (name === "search_web") return { tool_name: "WebSearch", tool_input: { query: args.query } };
+  if (name === "list_resources" || name === "read_resource") {
+    if (server === null || !mcp.includes(server)) return { refused: `${name} on ${server ?? "no server"}, which is not an MCP server ${given(mcp)}` };
+    return name === "list_resources" ? { tool_name: "ListMcpResourcesTool", tool_input: { server } } : { tool_name: "ReadMcpResourceTool", tool_input: { server, uri: args.Uri } };
   }
   if (name.startsWith("mcp_")) {
     let best: { server: string; prefix: string } | undefined;
