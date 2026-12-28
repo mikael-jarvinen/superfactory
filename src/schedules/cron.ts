@@ -9,6 +9,7 @@ export interface ParsedCron {
   doms: Set<number>;
   months: Set<number>;
   dows: Set<number>;
+  hourWildcard: boolean;
   domWildcard: boolean;
   dowWildcard: boolean;
 }
@@ -169,6 +170,8 @@ function parseField(raw: string, min: number, max: number, names: Record<string,
   return out;
 }
 
+const isStarWildcard = (raw: string): boolean => raw === "*" || /^\*\/\d+$/.test(raw);
+
 export function parseCron(expr: string): ParsedCron {
   const trimmed = expr.trim();
   if (!trimmed) throw new FactoryError("cron expression must not be empty");
@@ -186,18 +189,18 @@ export function parseCron(expr: string): ParsedCron {
     doms: parseField(domRaw, 1, 31, null, false, "day-of-month"),
     months: parseField(monthRaw, 1, 12, MONTH_NAMES, false, "month"),
     dows: parseField(dowRaw, 0, 6, DOW_NAMES, true, "day-of-week"),
-    domWildcard: domRaw === "*",
-    dowWildcard: dowRaw === "*",
+    hourWildcard: isStarWildcard(hourRaw),
+    domWildcard: isStarWildcard(domRaw),
+    dowWildcard: isStarWildcard(dowRaw),
   };
 }
 
 function dayMatches(cron: ParsedCron, parts: ZonedParts): boolean {
   const domHit = cron.doms.has(parts.day);
   const dowHit = cron.dows.has(parts.dow);
-  if (cron.domWildcard && cron.dowWildcard) return true;
-  if (cron.domWildcard) return dowHit;
-  if (cron.dowWildcard) return domHit;
-  // Standard Vixie cron: when both DOM and DOW are restricted, either matching fires.
+  // Vixie cron: if either DOM or DOW starts with `*` (including `*/N`), intersect (AND) both fields.
+  if (cron.domWildcard || cron.dowWildcard) return domHit && dowHit;
+  // When both DOM and DOW are explicitly restricted, either matching fires (OR).
   return domHit || dowHit;
 }
 
@@ -248,7 +251,10 @@ export function nextCronDue(expr: string | ParsedCron, tz: string, after: Date =
       t += p.minute < 30 ? 15 * MINUTE_MS : MINUTE_MS;
       continue;
     }
-    if (cron.minutes.has(p.minute) && !sameLocalMinute(p, afterParts) && !isRepeatedFallBackMinute(t, p, zone)) {
+    if (
+      cron.minutes.has(p.minute) &&
+      (cron.hourWildcard || (!sameLocalMinute(p, afterParts) && !isRepeatedFallBackMinute(t, p, zone)))
+    ) {
       return new Date(t);
     }
     t += MINUTE_MS;

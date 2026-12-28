@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { FactoryError } from "../util.js";
 import type { Workspace } from "../workspace.js";
-import { deliverAgentSync, runScheduleNow, type RunnerOptions } from "./runner.js";
+import { deliverAgentSync, runScheduleNow, tickSchedules, type RunnerOptions } from "./runner.js";
 import {
   createSchedule,
   deleteSchedule,
@@ -28,7 +28,8 @@ export const SCHEDULE_CRUD_USAGE = `  schedule list [--json]          list user 
   schedule enable <id>            enable a user schedule
   schedule disable <id>           disable a user schedule
   schedule delete <id>            delete a user schedule
-  schedule run-now <id>           trigger a user schedule immediately without changing its cadence`;
+  schedule run-now <id>           trigger a user schedule immediately without changing its cadence
+  schedule tick                   evaluate due user schedules once (for one-shot / launchd use)`;
 
 type Options = NonNullable<ParseArgsConfig["options"]>;
 
@@ -128,7 +129,7 @@ export async function runScheduleDeliverWorker(ws: Workspace, out: (line: string
   return 0;
 }
 
-export const SCHEDULE_CRUD_VERBS = new Set(["list", "show", "create", "edit", "enable", "disable", "delete", "run-now"]);
+export const SCHEDULE_CRUD_VERBS = new Set(["list", "show", "create", "edit", "enable", "disable", "delete", "run-now", "tick"]);
 
 export async function runScheduleCrud(
   ws: Workspace,
@@ -307,7 +308,19 @@ export async function runScheduleCrud(
       } else {
         out(`ran schedule ${id}: ${result.status}${result.error ? ` (${result.error})` : ""}`);
       }
-      return result.status === "error" ? 1 : 0;
+      return result.status === "ok" ? 0 : 1;
+    }
+
+    case "tick": {
+      const { v } = parse("schedule tick", rest, { json: { type: "boolean" } }, 0, 0);
+      const summary = await tickSchedules(ws, {
+        ...runnerOpts,
+        awaitCommands: runnerOpts?.awaitCommands ?? false,
+        awaitDeliveries: runnerOpts?.awaitDeliveries ?? true,
+        log: v.json ? () => {} : out,
+      });
+      if (v.json) out(JSON.stringify(summary));
+      return summary.errors > 0 ? 1 : 0;
     }
 
     default:

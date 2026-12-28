@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { serve } from "../src/board/server.js";
@@ -19,9 +19,12 @@ import {
   scheduleFile,
   scheduleLockFile,
   scheduleLogFile,
+  scheduleRunLockFile,
   updateScheduleState,
 } from "../src/schedules/store.js";
 import { renderSettings } from "../src/settings.js";
+import { processStart, stampString } from "../src/stacks/process.js";
+import { tryLock } from "../src/tickets/lock.js";
 import { openWorkspace } from "../src/workspace.js";
 import { factory, tempDir, tempWorkspace } from "./helpers.js";
 
@@ -900,7 +903,7 @@ test("command logs include timestamped delimiters, rotate at size cap, and delet
 
   assert.ok(existsSync(scheduleLockFile(ws, "log-rot")));
   assert.equal(deleteSchedule(ws, "log-rot"), true);
-  assert.equal(existsSync(scheduleLockFile(ws, "log-rot")), false, "lock file cleaned up on delete");
+  assert.ok(existsSync(scheduleLockFile(ws, "log-rot")), "lock file kept on disk to prevent flock inode-split race");
   assert.equal(existsSync(logPath), false, "log file cleaned up on delete");
   assert.equal(existsSync(`${logPath}.1`), false, "rotated log backup cleaned up on delete");
 });
@@ -944,4 +947,243 @@ test("schedules API returns 400 on malformed URL encoding and invalid PATCH catc
   } finally {
     await board.close();
   }
+});
+
+// ---------------------------------------------------------------- CodeRabbit triage fixes coverage
+
+test("cron treats */N as wildcard for Vixie DOM/DOW AND rule and runs wildcard-hour crons across DST fall-back", () => {
+  // 0 9 */2 * 1: odd days of month (1,3,5,...) INTERSECTED with Monday (dow=1).
+  // June 2026 Mondays are: 1 (odd), 8 (even -> skip), 15 (odd), 22 (even -> skip), 29 (odd).
+  const intersected = nextCronOccurrences("0 9 */2 * 1", "UTC", 3, new Date("2026-06-01T00:00:00Z"));
+  assert.deepEqual(
+    intersected.map((d) => d.toISOString()),
+    ["2026-06-01T09:00:00.000Z", "2026-06-15T09:00:00.000Z", "2026-06-29T09:00:00.000Z"],
+  );
+
+  // @hourly during Europe/Helsinki fall-back (2026-10-25 00:00Z = 03:00 EEST, 01:00Z = 03:00 EET, 02:00Z = 04:00 EET).
+  const hourly = nextCronOccurrences("@hourly", "Europe/Helsinki", 3, new Date("2026-10-24T23:30:00Z"));
+  assert.deepEqual(
+    hourly.map((d) => d.toISOString()),
+    [
+      "2026-10-25T00:00:00.000Z",
+      "2026-10-25T01:00:00.000Z",
+      "2026-10-25T02:00:00.000Z",
+    ],
+  );
+});
+
+test("reserved schedule id 'preview' is rejected", () => {
+  const ws = makeWs();
+  assert.throws(
+    () => createSchedule(ws, {
+      id: "preview",
+      name: "Preview Collision",
+      kind: "recurring",
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      target: { type: "command", command: "echo hi" },
+    }),
+    /reserved/,
+  );
+});
+
+test("re-enabling a completed one-time schedule within catchUpMinutes clears lastFiredSlot and fires again", async () => {
+  const ws = makeWs();
+  const baseNow = new Date("2026-06-01T09:00:00Z");
+  createSchedule(ws, {
+    id: "reenable-once",
+    name: "Reenable Once",
+    kind: "once",
+    runAt: "2026-06-01T10:00:00Z",
+    catchUpMinutes: 30,
+    target: { type: "agent", agent: "ada", prompt: "go" },
+    now: baseNow,
+  });
+
+  let fires = 0;
+  await tickSchedules(ws, {
+    now: () => Date.parse("2026-06-01T10:00:10Z"),
+    deliverAgent: () => { fires++; return { status: "ok" }; },
+  });
+  assert.equal(fires, 1);
+  assert.equal(getSchedule(ws, "reenable-once")!.completed, true);
+  assert.equal(getSchedule(ws, "reenable-once")!.lastFiredSlot, "2026-06-01T10:00:00.000Z");
+
+  // Re-enable within the 30-minute catch-up window
+  const reenabled = editSchedule(ws, "reenable-once", {
+    enabled: true,
+    now: new Date("2026-06-01T10:05:00Z"),
+  });
+  assert.equal(reenabled.enabled, true);
+  assert.equal(reenabled.completed, false);
+  assert.equal(reenabled.lastFiredSlot, null);
+
+  const res = await tickSchedules(ws, {
+    now: () => Date.parse("2026-06-01T10:05:10Z"),
+    deliverAgent: () => { fires++; return { status: "ok" }; },
+  });
+  assert.equal(res.fired, 1);
+  assert.equal(fires, 2);
+});
+
+test("tickSchedules isolates bad stored cron, keeps inFlight clean on throw, and guards mid-delivery restart/disable", async () => {
+  const ws = makeWs();
+  const baseNow = new Date("2026-06-01T08:00:00Z");
+
+  // Corrupt schedule (bad stored cron)
+  createSchedule(ws, {
+    id: "bad-cron",
+    name: "Bad Cron",
+    kind: "recurring",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    target: { type: "agent", agent: "ada", prompt: "x" },
+    now: baseNow,
+  });
+  updateScheduleState(ws, "bad-cron", (cur) => ({ ...cur, cron: "not a cron", nextDueAt: null }));
+
+  // Healthy schedule
+  createSchedule(ws, {
+    id: "good-sched",
+    name: "Good Sched",
+    kind: "once",
+    runAt: "2026-06-01T09:00:00Z",
+    catchUpMinutes: 10,
+    target: { type: "agent", agent: "ada", prompt: "ok" },
+    now: baseNow,
+  });
+
+  // Verify healthy schedule still fires even though bad-cron throws during computeNextDue,
+  // AND lastFiredSlot is persisted before delivery starts (and retained if disabled mid-delivery).
+  let seenClaimedSlot: string | null | undefined;
+  const inFlight = new Set<string>();
+  const summary = await tickSchedules(ws, {
+    now: () => Date.parse("2026-06-01T09:00:05Z"),
+    inFlight,
+    deliverAgent: (_w, _a, _p, sched) => {
+      seenClaimedSlot = getSchedule(ws, sched.id)?.lastFiredSlot;
+      // Disable one-time schedule mid-delivery
+      editSchedule(ws, sched.id, { enabled: false, now: new Date("2026-06-01T09:00:06Z") });
+      return { status: "ok", detail: "sent" };
+    },
+  });
+  assert.equal(summary.errors, 1);
+  assert.equal(summary.fired, 1);
+  assert.equal(inFlight.size, 0);
+  assert.equal(seenClaimedSlot, "2026-06-01T09:00:00.000Z");
+
+  // Re-enabling the disabled (not completed) one-time schedule within grace must NOT double-fire it.
+  editSchedule(ws, "good-sched", { enabled: true, now: new Date("2026-06-01T09:00:10Z") });
+  let secondFires = 0;
+  await tickSchedules(ws, {
+    now: () => Date.parse("2026-06-01T09:00:15Z"),
+    deliverAgent: () => { secondFires++; return { status: "ok" }; },
+  });
+  assert.equal(secondFires, 0);
+  assert.equal(getSchedule(ws, "good-sched")!.completed, true);
+
+  // Throwing envFn must not wedge inFlight
+  createSchedule(ws, {
+    id: "env-throw",
+    name: "Env Throw",
+    kind: "once",
+    runAt: "2026-06-01T09:00:00Z",
+    target: { type: "command", command: "echo hi" },
+    now: baseNow,
+  });
+  const resThrow = await tickSchedules(ws, {
+    now: () => Date.parse("2026-06-01T09:00:05Z"),
+    inFlight,
+    env: () => { throw new Error("boom env"); },
+  });
+  assert.equal(resThrow.errors, 2); // bad-cron + env-throw
+  assert.equal(inFlight.size, 0);
+});
+
+test("cross-process run lock and activePid prevent overlapping runs, and manual busy run returns explicit non-ok", async () => {
+  const ws = makeWs();
+  createSchedule(ws, {
+    id: "lock-test",
+    name: "Lock Test",
+    kind: "recurring",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    target: { type: "agent", agent: "ada", prompt: "ping" },
+    now: new Date("2026-06-01T08:00:00Z"),
+  });
+
+  // Hold cross-process run lock externally -> runScheduleNow throws ScheduleInFlightError & tickSchedules skips
+  const fd = tryLock(scheduleRunLockFile(ws, "lock-test"));
+  assert.notEqual(fd, null);
+  try {
+    await assert.rejects(() => runScheduleNow(ws, "lock-test"), ScheduleInFlightError);
+    const tickRes = await tickSchedules(ws, {
+      now: () => Date.parse("2026-06-01T09:00:05Z"),
+      deliverAgent: () => ({ status: "ok" }),
+    });
+    assert.equal(tickRes.started, 0);
+  } finally {
+    closeSync(fd!);
+  }
+
+  // Active command PID with current process's stamp blocks overlapping run
+  updateScheduleState(ws, "lock-test", (cur) => ({
+    ...cur,
+    activePid: process.pid,
+    activeStamp: stampString(processStart(process.pid)),
+  }));
+  await assert.rejects(() => runScheduleNow(ws, "lock-test"), ScheduleInFlightError);
+  updateScheduleState(ws, "lock-test", (cur) => ({ ...cur, activePid: null, activeStamp: null }));
+
+  // Manual run-now on busy agent: CLI exits 1, API returns ok: false & busy: true, message doesn't say "will retry"
+  const outLines: string[] = [];
+  const cliCode = await runScheduleCrud(ws, "run-now", ["lock-test"], (l) => outLines.push(l), {
+    deliverAgent: () => ({ status: "busy-retry", error: "ada is busy (mid-turn); will retry" }),
+  });
+  assert.equal(cliCode, 1);
+  assert.doesNotMatch(outLines.join("\n"), /will retry/);
+  assert.match(outLines.join("\n"), /not auto-retried/);
+
+  const board = await serve(ws, {
+    port: 0,
+    plan: null,
+    scheduleRunner: {
+      deliverAgent: () => ({ status: "busy-retry", error: "ada is busy (mid-turn); will retry" }),
+    },
+  });
+  try {
+    const res = await fetch(`${board.url}/api/schedules/lock-test/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: board.url },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { ok: boolean; busy: boolean; result: { status: string; error: string } };
+    assert.equal(body.ok, false);
+    assert.equal(body.busy, true);
+    assert.equal(body.result.status, "busy-retry");
+    assert.doesNotMatch(body.result.error, /will retry/);
+  } finally {
+    await board.close();
+  }
+});
+
+test("CLI factory schedule run-now awaits command exit and returns non-zero on failing command", () => {
+  const ws = makeWs();
+  createSchedule(ws, {
+    id: "fail-cmd",
+    name: "Failing Command",
+    kind: "recurring",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    target: { type: "command", command: "sleep 0.15 && exit 7" },
+    now: new Date("2026-06-01T08:00:00Z"),
+  });
+
+  const res = factory(ws.dir, ["schedule", "run-now", "fail-cmd"]);
+  assert.equal(res.status, 1, "CLI run-now must await failing command and exit 1");
+  const after = getSchedule(ws, "fail-cmd")!;
+  assert.equal(after.lastStatus, "error");
+  assert.equal(after.runs.length, 1);
+  assert.match(after.lastError ?? "", /7/);
 });

@@ -45,6 +45,8 @@ export interface Schedule {
   nextDueAt: string | null;
   pendingSlot?: string | null;
   lastFiredSlot?: string | null;
+  activePid?: number | null;
+  activeStamp?: string | null;
   lastRunAt: string | null;
   lastStatus: ScheduleRunStatus | null;
   lastError: string | null;
@@ -79,6 +81,7 @@ export interface EditScheduleInput {
 
 export const MAX_RUNS = 20;
 export const ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const RESERVED_IDS = new Set(["preview"]);
 const MAX_NAME = 200;
 const MAX_PROMPT = 200_000;
 const MAX_COMMAND = 20_000;
@@ -87,12 +90,16 @@ export const schedulesDir = (ws: Workspace) => join(ws.stateDir, "schedules");
 const locksDir = (ws: Workspace) => join(schedulesDir(ws), ".locks");
 export const scheduleFile = (ws: Workspace, id: string) => join(schedulesDir(ws), `${id}.json`);
 export const scheduleLockFile = (ws: Workspace, id: string) => join(locksDir(ws), `${id}.lock`);
+export const scheduleRunLockFile = (ws: Workspace, id: string) => join(locksDir(ws), `${id}.run.lock`);
 export const scheduleLogFile = (ws: Workspace, id: string) => join(ws.logsDir, `schedule-${id}.log`);
 const lockFile = scheduleLockFile;
 
 export function validateId(id: string): string {
   if (!ID_RE.test(id)) {
     throw new FactoryError(`invalid schedule id ${JSON.stringify(id)}: use 1-64 lowercase letters, digits, '-' or '_' starting with a letter or digit`);
+  }
+  if (RESERVED_IDS.has(id)) {
+    throw new FactoryError(`schedule id ${JSON.stringify(id)} is reserved`);
   }
   return id;
 }
@@ -321,6 +328,7 @@ export function editSchedule(ws: Workspace, id: string, patch: EditScheduleInput
       patch.runAt !== undefined ||
       (patch.enabled === true && !cur.enabled);
 
+    let clearLastFired = false;
     if (kind === "recurring") {
       const nextCron = patch.cron ?? cur.cron;
       if (!nextCron) throw new FactoryError("recurring schedule requires cron expression");
@@ -337,6 +345,7 @@ export function editSchedule(ws: Workspace, id: string, patch: EditScheduleInput
       }
       if (patch.runAt !== undefined || (patch.enabled === true && cur.completed)) {
         completed = false;
+        clearLastFired = true;
       }
     }
 
@@ -348,6 +357,7 @@ export function editSchedule(ws: Workspace, id: string, patch: EditScheduleInput
       catchUpMinutes,
       target,
       updatedAt: nowIso,
+      ...(clearLastFired ? { lastFiredSlot: null } : {}),
       ...(kind === "recurring" ? { cron, timezone } : { runAt, completed: completed ?? false }),
     };
     if (kind === "recurring") {
@@ -389,7 +399,7 @@ export function deleteSchedule(ws: Workspace, id: string): boolean {
     return true;
   });
   if (removed) {
-    unlinkIfExists(lockFile(ws, id));
+    // Keep .locks/<id>.lock on disk to avoid the flock unlink inode-split race between concurrent writers.
     const logPath = scheduleLogFile(ws, id);
     unlinkIfExists(logPath);
     unlinkIfExists(`${logPath}.1`);

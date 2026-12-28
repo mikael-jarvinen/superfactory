@@ -10,17 +10,20 @@ import { leaveNote } from "../board/inbox.js";
 import { findSession } from "../fleet.js";
 import { launch, roleAppendix, roleOf } from "../launch.js";
 import { ask, Unreachable } from "../remote.js";
+import { alive, processStart, stampMatches, stampString } from "../stacks/process.js";
+import { tryLock } from "../tickets/lock.js";
 import { transportFor } from "../transport.js";
 import { FactoryError } from "../util.js";
 import { wake } from "../wake.js";
 import type { Workspace } from "../workspace.js";
-import { defaultTimezone, nextCronDue, sameLocalMinute, zonedParts } from "./cron.js";
+import { defaultTimezone, nextCronDue, parseCron, sameLocalMinute, zonedParts } from "./cron.js";
 import {
   appendRunEntry,
   computeNextDue,
   listSchedules,
   requireSchedule,
   scheduleLogFile,
+  scheduleRunLockFile,
   type Schedule,
   type ScheduleRunStatus,
   updateScheduleState,
@@ -170,10 +173,13 @@ export function defaultDeliverAgent(
 ): Promise<DeliveryResult> {
   return new Promise((resolve) => {
     let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
     const finish = (res: DeliveryResult) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       resolve(res);
     };
 
@@ -189,13 +195,39 @@ export function defaultDeliverAgent(
       return;
     }
 
-    const timer = setTimeout(() => {
+    child.once("error", (e: NodeJS.ErrnoException) => {
+      finish({ status: "error", error: `delivery worker spawn error: ${e.message}` });
+    });
+
+    if (!child.stdin || !child.stdout || !child.stderr) {
       try {
         child.kill("SIGKILL");
       } catch {
         // already exited
       }
-      finish({ status: "busy-retry", error: `delivery worker for ${agentName} timed out after ${DELIVER_TIMEOUT_MS / 1000}s; will retry` });
+      finish({ status: "error", error: "delivery worker failed to initialize stdio streams" });
+      return;
+    }
+
+    timer = setTimeout(() => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // already exited
+      }
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already exited
+        }
+      }, 2000);
+      killTimer.unref();
+      // Do not auto-retry on timeout: the worker may have already delivered the prompt before hanging.
+      finish({
+        status: "error",
+        error: `delivery worker for ${agentName} timed out after ${DELIVER_TIMEOUT_MS / 1000}s; delivery status unknown (not auto-retried)`,
+      });
     }, DELIVER_TIMEOUT_MS);
     timer.unref();
 
@@ -205,13 +237,12 @@ export function defaultDeliverAgent(
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => { stdout += chunk; });
     child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
     child.stdin.on("error", () => {});
     child.stdin.end(JSON.stringify({ agentName, prompt, sched }));
 
-    child.once("error", (e: NodeJS.ErrnoException) => {
-      finish({ status: "error", error: `delivery worker spawn error: ${e.message}` });
-    });
-    child.once("exit", (code, sig) => {
+    child.once("close", (code, sig) => {
       const lines = stdout.trim().split("\n").filter(Boolean);
       const lastLine = lines[lines.length - 1];
       if (lastLine) {
@@ -231,12 +262,18 @@ export function defaultDeliverAgent(
   });
 }
 
+export interface RunCommandOptions {
+  unref?: boolean;
+  onSpawn?: (pid: number, stamp: string | null) => void;
+}
+
 export function defaultRunCommand(
   ws: Workspace,
   command: string,
   sched: Schedule,
   env: NodeJS.ProcessEnv,
   maxLogBytes: number = MAX_SCHEDULE_LOG_BYTES,
+  options: RunCommandOptions = {},
 ): Promise<DeliveryResult> {
   return new Promise((resolve) => {
     mkdirSync(ws.logsDir, { recursive: true });
@@ -273,15 +310,60 @@ export function defaultRunCommand(
       return;
     }
     closeSync(fd);
-    child.unref();
+    if (child.pid && options.onSpawn) {
+      let stamp: string | null = null;
+      try {
+        stamp = stampString(processStart(child.pid));
+      } catch {
+        stamp = null;
+      }
+      try {
+        options.onSpawn(child.pid, stamp);
+      } catch {
+        // non-fatal
+      }
+    }
+    if (options.unref !== false) {
+      child.unref();
+    }
+    let settled = false;
+    const finish = (res: DeliveryResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
     child.once("error", (e: NodeJS.ErrnoException) => {
-      resolve({ status: "error", error: `command spawn error: ${e.message}` });
+      finish({ status: "error", error: `command spawn error: ${e.message}` });
     });
     child.once("exit", (code, sig) => {
-      if (code === 0) resolve({ status: "ok", detail: "exit 0" });
-      else resolve({ status: "error", error: `command exited with ${code ?? sig ?? "unknown"}` });
+      if (code === 0) finish({ status: "ok", detail: "exit 0" });
+      else finish({ status: "error", error: `command exited with ${code ?? sig ?? "unknown"}` });
     });
   });
+}
+
+function isActiveCommandAlive(s: Schedule): boolean {
+  if (!s.activePid) return false;
+  try {
+    return s.activeStamp ? stampMatches(s.activeStamp, s.activePid) : alive(s.activePid);
+  } catch {
+    return false;
+  }
+}
+
+function acquireRunLock(ws: Workspace, id: string): (() => void) | null {
+  const fd = tryLock(scheduleRunLockFile(ws, id));
+  if (fd === null) return null;
+  let closed = false;
+  return () => {
+    if (closed) return;
+    closed = true;
+    try {
+      closeSync(fd);
+    } catch {
+      // already closed
+    }
+  };
 }
 
 function timingMatches(cur: Schedule, snap: Schedule): boolean {
@@ -293,11 +375,12 @@ function timingMatches(cur: Schedule, snap: Schedule): boolean {
 }
 
 function nextRecurringAfter(cron: string, tz: string, slotMs: number, nowMs: number): string {
+  const parsed = parseCron(cron);
   const after = new Date(Math.max(nowMs, slotMs));
-  let cand = nextCronDue(cron, tz, after);
-  // Prevent DST fall-back repeated-hour double-fire even when a slot fired slightly after its exact minute.
-  if (sameLocalMinute(zonedParts(cand, tz), zonedParts(new Date(slotMs), tz))) {
-    cand = nextCronDue(cron, tz, cand);
+  let cand = nextCronDue(parsed, tz, after);
+  // Prevent DST fall-back repeated-hour double-fire for specific-hour crons even when a slot fired slightly after its exact minute.
+  if (!parsed.hourWildcard && sameLocalMinute(zonedParts(cand, tz), zonedParts(new Date(slotMs), tz))) {
+    cand = nextCronDue(parsed, tz, cand);
   }
   return cand.toISOString();
 }
@@ -326,11 +409,19 @@ export async function tickSchedules(ws: Workspace, opts: RunnerOptions = {}): Pr
   const log = opts.log ?? (() => {});
   const deliverAgent = opts.deliverAgent ?? defaultDeliverAgent;
   const maxLogBytes = opts.maxLogBytes ?? MAX_SCHEDULE_LOG_BYTES;
-  const runCommand = opts.runCommand ?? ((w, cmd, sched, env) => defaultRunCommand(w, cmd, sched, env, maxLogBytes));
   const envFn = opts.env ?? (() => ({ ...process.env }));
   const inFlight = opts.inFlight ?? new Set<string>();
   const awaitCommands = opts.awaitCommands ?? false;
   const awaitDeliveries = opts.awaitDeliveries ?? true;
+  const runCommand =
+    opts.runCommand ??
+    ((w, cmd, sched, env) =>
+      defaultRunCommand(w, cmd, sched, env, maxLogBytes, {
+        unref: !awaitCommands,
+        onSpawn: (pid, stamp) => {
+          updateScheduleState(w, sched.id, (cur) => ({ ...cur, activePid: pid, activeStamp: stamp }));
+        },
+      }));
 
   const summary: TickSummary = { evaluated: 0, started: 0, fired: 0, retried: 0, missed: 0, errors: 0 };
   const schedules = listSchedules(ws);
@@ -338,162 +429,97 @@ export async function tickSchedules(ws: Workspace, opts: RunnerOptions = {}): Pr
 
   for (const s of schedules) {
     if (!s.enabled || (s.kind === "once" && s.completed) || inFlight.has(s.id)) continue;
+    if (isActiveCommandAlive(s)) continue;
     summary.evaluated++;
 
-    const nowMs = nowFn();
-    const nowIso = new Date(nowMs).toISOString();
-    const slotIso = s.pendingSlot ?? s.nextDueAt;
+    let releaseLock: (() => void) | null = null;
+    let addedInFlight = false;
+    let handedOff = false;
+    try {
+      const nowMs = nowFn();
+      const nowIso = new Date(nowMs).toISOString();
+      const slotIso = s.pendingSlot ?? s.nextDueAt;
 
-    if (!slotIso) {
-      updateScheduleState(ws, s.id, (cur) => {
-        if (!cur.enabled || cur.nextDueAt) return null;
-        return { ...cur, nextDueAt: computeNextDue(cur, new Date(nowMs)), updatedAt: nowIso };
-      });
-      continue;
-    }
-
-    const slotMs = Date.parse(slotIso);
-    if (!Number.isFinite(slotMs) || slotMs > nowMs + 1000) continue;
-
-    // Restart safety: never double-fire a slot already settled.
-    if (s.lastFiredSlot === slotIso) {
-      updateScheduleState(ws, s.id, (cur) => {
-        if (!cur.enabled || !timingMatches(cur, s) || cur.lastFiredSlot !== slotIso) return null;
-        return { ...cur, ...advanceAfterSettle(cur, slotMs, nowMs), updatedAt: nowIso };
-      });
-      continue;
-    }
-
-    const ageMs = nowMs - slotMs;
-    const catchUpMs = Math.max(0, s.catchUpMinutes) * 60_000;
-    const windowMs = s.pendingSlot
-      ? (s.catchUpMinutes > 0 ? Math.max(tickGraceMs, catchUpMs) : Math.max(tickGraceMs, defaultRetryMs))
-      : Math.max(tickGraceMs, catchUpMs);
-
-    if (ageMs > windowMs) {
-      const reason = s.pendingSlot ? "busy-retry window expired" : "missed fire outside catch-up window";
-      log(`schedule ${s.id}: ${reason} (due ${slotIso})`);
-      updateScheduleState(ws, s.id, (cur) => {
-        if (!cur.enabled || !timingMatches(cur, s)) return null;
-        return {
-          ...cur,
-          ...advanceAfterSettle(cur, slotMs, nowMs),
-          lastFiredSlot: slotIso,
-          lastRunAt: nowIso,
-          lastStatus: "missed",
-          lastError: reason,
-          updatedAt: nowIso,
-          runs: appendRunEntry(cur.runs, { at: nowIso, slot: slotIso, status: "missed", error: reason }),
-        };
-      });
-      summary.missed++;
-      continue;
-    }
-
-    inFlight.add(s.id);
-    if (s.target.type === "command") {
-      // Claim the slot atomically before running so a crash/restart never double-fires it.
-      const claimed = updateScheduleState(ws, s.id, (cur) => {
-        if (!cur.enabled || !timingMatches(cur, s) || cur.lastFiredSlot === slotIso) return null;
-        return {
-          ...cur,
-          ...advanceAfterSettle(cur, slotMs, nowMs),
-          lastFiredSlot: slotIso,
-          lastRunAt: nowIso,
-          updatedAt: nowIso,
-        };
-      });
-      if (!claimed || claimed.lastFiredSlot !== slotIso) {
-        inFlight.delete(s.id);
+      if (!slotIso) {
+        updateScheduleState(ws, s.id, (cur) => {
+          if (!cur.enabled || cur.nextDueAt) return null;
+          return { ...cur, nextDueAt: computeNextDue(cur, new Date(nowMs)), updatedAt: nowIso };
+        });
         continue;
       }
-      summary.started++;
-      const cmd = s.target.command;
-      const p = runCommand(ws, cmd, s, envFn())
-        .then((res) => {
-          const doneAt = new Date(nowFn()).toISOString();
-          updateScheduleState(ws, s.id, (cur) => ({
-            ...cur,
-            lastRunAt: doneAt,
-            lastStatus: res.status,
-            lastError: res.error ?? null,
-            updatedAt: doneAt,
-            runs: appendRunEntry(cur.runs, {
-              at: doneAt,
-              slot: slotIso,
-              status: res.status,
-              ...(res.error ? { error: res.error } : {}),
-              ...(res.detail ? { detail: res.detail } : {}),
-            }),
-          }));
-          if (res.status === "ok") {
-            if (awaitCommands) summary.fired++;
-          } else {
-            if (awaitCommands) summary.errors++;
-            log(`schedule ${s.id}: command failed: ${res.error ?? "unknown"}`);
-          }
-        })
-        .catch((e: unknown) => {
-          const doneAt = new Date(nowFn()).toISOString();
-          const err = (e as Error)?.message ?? String(e);
-          updateScheduleState(ws, s.id, (cur) => ({
-            ...cur,
-            lastRunAt: doneAt,
-            lastStatus: "error",
-            lastError: err,
-            updatedAt: doneAt,
-            runs: appendRunEntry(cur.runs, { at: doneAt, slot: slotIso, status: "error", error: err }),
-          }));
-          if (awaitCommands) summary.errors++;
-          log(`schedule ${s.id}: command threw: ${err}`);
-        })
-        .finally(() => {
-          inFlight.delete(s.id);
-        });
-      if (awaitCommands) pending.push(p);
-      continue;
-    }
 
-    // Native agent prompt delivery
-    summary.started++;
-    const agentTarget = s.target;
-    const p = Promise.resolve()
-      .then(() => deliverAgent(ws, agentTarget.agent, agentTarget.prompt, s, envFn()))
-      .then((res) => {
-        const doneAt = new Date(nowFn()).toISOString();
-        if (res.status === "busy-retry") {
-          log(`schedule ${s.id}: ${res.error ?? "agent busy"}, retrying later`);
-          updateScheduleState(ws, s.id, (cur) => {
-            const stillValid = cur.enabled && timingMatches(cur, s);
-            return {
+      const slotMs = Date.parse(slotIso);
+      if (!Number.isFinite(slotMs) || slotMs > nowMs + 1000) continue;
+
+      // Restart safety: never double-fire a slot already settled or claimed mid-delivery.
+      if (s.lastFiredSlot === slotIso) {
+        updateScheduleState(ws, s.id, (cur) => {
+          if (!cur.enabled || !timingMatches(cur, s) || cur.lastFiredSlot !== slotIso) return null;
+          return { ...cur, ...advanceAfterSettle(cur, slotMs, nowMs), updatedAt: nowIso };
+        });
+        continue;
+      }
+
+      const ageMs = nowMs - slotMs;
+      const catchUpMs = Math.max(0, s.catchUpMinutes) * 60_000;
+      const windowMs = s.pendingSlot
+        ? (s.catchUpMinutes > 0 ? Math.max(tickGraceMs, catchUpMs) : Math.max(tickGraceMs, defaultRetryMs))
+        : Math.max(tickGraceMs, catchUpMs);
+
+      if (ageMs > windowMs) {
+        const reason = s.pendingSlot ? "busy-retry window expired" : "missed fire outside catch-up window";
+        log(`schedule ${s.id}: ${reason} (due ${slotIso})`);
+        updateScheduleState(ws, s.id, (cur) => {
+          if (!cur.enabled || !timingMatches(cur, s)) return null;
+          return {
+            ...cur,
+            ...advanceAfterSettle(cur, slotMs, nowMs),
+            lastFiredSlot: slotIso,
+            lastRunAt: nowIso,
+            lastStatus: "missed",
+            lastError: reason,
+            updatedAt: nowIso,
+            runs: appendRunEntry(cur.runs, { at: nowIso, slot: slotIso, status: "missed", error: reason }),
+          };
+        });
+        summary.missed++;
+        continue;
+      }
+
+      releaseLock = acquireRunLock(ws, s.id);
+      if (!releaseLock) continue;
+      inFlight.add(s.id);
+      addedInFlight = true;
+
+      if (s.target.type === "command") {
+        // Claim the slot atomically before running so a crash/restart never double-fires it.
+        const claimed = updateScheduleState(ws, s.id, (cur) => {
+          if (!cur.enabled || !timingMatches(cur, s) || cur.lastFiredSlot === slotIso || isActiveCommandAlive(cur)) return null;
+          return {
+            ...cur,
+            ...advanceAfterSettle(cur, slotMs, nowMs),
+            lastFiredSlot: slotIso,
+            activePid: null,
+            activeStamp: null,
+            lastRunAt: nowIso,
+            updatedAt: nowIso,
+          };
+        });
+        if (!claimed || claimed.lastFiredSlot !== slotIso) {
+          continue;
+        }
+        summary.started++;
+        const cmd = s.target.command;
+        const cmdEnv = envFn();
+        const release = releaseLock;
+        const p = Promise.resolve()
+          .then(() => runCommand(ws, cmd, s, cmdEnv))
+          .then((res) => {
+            const doneAt = new Date(nowFn()).toISOString();
+            updateScheduleState(ws, s.id, (cur) => ({
               ...cur,
-              ...(stillValid ? { pendingSlot: slotIso } : {}),
-              lastRunAt: doneAt,
-              lastStatus: "busy-retry",
-              lastError: res.error ?? "agent busy",
-              updatedAt: doneAt,
-              runs: appendRunEntry(cur.runs, {
-                at: doneAt,
-                slot: slotIso,
-                status: "busy-retry",
-                error: res.error ?? "agent busy",
-              }),
-            };
-          });
-          if (awaitDeliveries) summary.retried++;
-        } else {
-          if (res.status === "ok") {
-            log(`schedule ${s.id}: ${res.detail ?? "delivered"}`);
-            if (awaitDeliveries) summary.fired++;
-          } else {
-            log(`schedule ${s.id}: failed: ${res.error ?? "unknown"}`);
-            if (awaitDeliveries) summary.errors++;
-          }
-          updateScheduleState(ws, s.id, (cur) => {
-            const stillValid = cur.enabled && timingMatches(cur, s);
-            return {
-              ...cur,
-              ...(stillValid ? { ...advanceAfterSettle(cur, slotMs, nowMs), lastFiredSlot: slotIso } : {}),
+              activePid: null,
+              activeStamp: null,
               lastRunAt: doneAt,
               lastStatus: res.status,
               lastError: res.error ?? null,
@@ -505,32 +531,161 @@ export async function tickSchedules(ws: Workspace, opts: RunnerOptions = {}): Pr
                 ...(res.error ? { error: res.error } : {}),
                 ...(res.detail ? { detail: res.detail } : {}),
               }),
-            };
+            }));
+            if (res.status === "ok") {
+              if (awaitCommands) summary.fired++;
+            } else {
+              if (awaitCommands) summary.errors++;
+              log(`schedule ${s.id}: command failed: ${res.error ?? "unknown"}`);
+            }
+          })
+          .catch((e: unknown) => {
+            const doneAt = new Date(nowFn()).toISOString();
+            const err = (e as Error)?.message ?? String(e);
+            try {
+              updateScheduleState(ws, s.id, (cur) => ({
+                ...cur,
+                activePid: null,
+                activeStamp: null,
+                lastRunAt: doneAt,
+                lastStatus: "error",
+                lastError: err,
+                updatedAt: doneAt,
+                runs: appendRunEntry(cur.runs, { at: doneAt, slot: slotIso, status: "error", error: err }),
+              }));
+            } catch (stateErr) {
+              log(`schedule ${s.id}: failed to persist command error state: ${(stateErr as Error)?.message ?? String(stateErr)}`);
+            }
+            if (awaitCommands) summary.errors++;
+            log(`schedule ${s.id}: command threw: ${err}`);
+          })
+          .finally(() => {
+            inFlight.delete(s.id);
+            release();
+          })
+          .catch((err: unknown) => {
+            log(`schedule ${s.id}: command finalizer failed: ${(err as Error)?.message ?? String(err)}`);
           });
-        }
-      })
-      .catch((e: unknown) => {
-        const doneAt = new Date(nowFn()).toISOString();
-        const err = (e as Error)?.message ?? String(e);
-        log(`schedule ${s.id}: unexpected error: ${err}`);
-        updateScheduleState(ws, s.id, (cur) => {
-          const stillValid = cur.enabled && timingMatches(cur, s);
-          return {
-            ...cur,
-            ...(stillValid ? { ...advanceAfterSettle(cur, slotMs, nowMs), lastFiredSlot: slotIso } : {}),
-            lastRunAt: doneAt,
-            lastStatus: "error",
-            lastError: err,
-            updatedAt: doneAt,
-            runs: appendRunEntry(cur.runs, { at: doneAt, slot: slotIso, status: "error", error: err }),
-          };
-        });
-        if (awaitDeliveries) summary.errors++;
-      })
-      .finally(() => {
-        inFlight.delete(s.id);
+        handedOff = true;
+        if (awaitCommands) pending.push(p);
+        continue;
+      }
+
+      // Native agent prompt delivery: claim lastFiredSlot before starting so a restart mid-delivery
+      // cannot double-fire the same prompt (reverted if the agent is cleanly reported busy-retry).
+      let prevLastFiredSlot: string | null = null;
+      const claimed = updateScheduleState(ws, s.id, (cur) => {
+        if (!cur.enabled || !timingMatches(cur, s) || cur.lastFiredSlot === slotIso) return null;
+        prevLastFiredSlot = cur.lastFiredSlot ?? null;
+        return {
+          ...cur,
+          lastFiredSlot: slotIso,
+          updatedAt: nowIso,
+        };
       });
-    if (awaitDeliveries) pending.push(p);
+      if (!claimed || claimed.lastFiredSlot !== slotIso) {
+        continue;
+      }
+
+      summary.started++;
+      const agentTarget = s.target;
+      const agentEnv = envFn();
+      const release = releaseLock;
+      const p = Promise.resolve()
+        .then(() => deliverAgent(ws, agentTarget.agent, agentTarget.prompt, s, agentEnv))
+        .then((res) => {
+          const doneAt = new Date(nowFn()).toISOString();
+          if (res.status === "busy-retry") {
+            log(`schedule ${s.id}: ${res.error ?? "agent busy"}, retrying later`);
+            updateScheduleState(ws, s.id, (cur) => {
+              const stillValid = cur.enabled && timingMatches(cur, s);
+              return {
+                ...cur,
+                ...(cur.lastFiredSlot === slotIso ? { lastFiredSlot: prevLastFiredSlot } : {}),
+                ...(stillValid ? { pendingSlot: slotIso } : {}),
+                lastRunAt: doneAt,
+                lastStatus: "busy-retry",
+                lastError: res.error ?? "agent busy",
+                updatedAt: doneAt,
+                runs: appendRunEntry(cur.runs, {
+                  at: doneAt,
+                  slot: slotIso,
+                  status: "busy-retry",
+                  error: res.error ?? "agent busy",
+                }),
+              };
+            });
+            if (awaitDeliveries) summary.retried++;
+          } else {
+            if (res.status === "ok") {
+              log(`schedule ${s.id}: ${res.detail ?? "delivered"}`);
+              if (awaitDeliveries) summary.fired++;
+            } else {
+              log(`schedule ${s.id}: failed: ${res.error ?? "unknown"}`);
+              if (awaitDeliveries) summary.errors++;
+            }
+            updateScheduleState(ws, s.id, (cur) => {
+              const sameTiming = timingMatches(cur, s);
+              const stillValid = cur.enabled && sameTiming;
+              return {
+                ...cur,
+                ...(stillValid ? { ...advanceAfterSettle(cur, slotMs, nowMs), lastFiredSlot: slotIso } : sameTiming ? { lastFiredSlot: slotIso } : {}),
+                lastRunAt: doneAt,
+                lastStatus: res.status,
+                lastError: res.error ?? null,
+                updatedAt: doneAt,
+                runs: appendRunEntry(cur.runs, {
+                  at: doneAt,
+                  slot: slotIso,
+                  status: res.status,
+                  ...(res.error ? { error: res.error } : {}),
+                  ...(res.detail ? { detail: res.detail } : {}),
+                }),
+              };
+            });
+          }
+        })
+        .catch((e: unknown) => {
+          const doneAt = new Date(nowFn()).toISOString();
+          const err = (e as Error)?.message ?? String(e);
+          log(`schedule ${s.id}: unexpected error: ${err}`);
+          try {
+            updateScheduleState(ws, s.id, (cur) => {
+              const sameTiming = timingMatches(cur, s);
+              const stillValid = cur.enabled && sameTiming;
+              return {
+                ...cur,
+                ...(stillValid ? { ...advanceAfterSettle(cur, slotMs, nowMs), lastFiredSlot: slotIso } : sameTiming ? { lastFiredSlot: slotIso } : {}),
+                lastRunAt: doneAt,
+                lastStatus: "error",
+                lastError: err,
+                updatedAt: doneAt,
+                runs: appendRunEntry(cur.runs, { at: doneAt, slot: slotIso, status: "error", error: err }),
+              };
+            });
+          } catch (stateErr) {
+            log(`schedule ${s.id}: failed to persist delivery error state: ${(stateErr as Error)?.message ?? String(stateErr)}`);
+          }
+          if (awaitDeliveries) summary.errors++;
+        })
+        .finally(() => {
+          inFlight.delete(s.id);
+          release();
+        })
+        .catch((err: unknown) => {
+          log(`schedule ${s.id}: delivery finalizer failed: ${(err as Error)?.message ?? String(err)}`);
+        });
+      handedOff = true;
+      if (awaitDeliveries) pending.push(p);
+    } catch (e) {
+      log(`schedule ${s.id}: evaluation failed: ${(e as Error)?.message ?? String(e)}`);
+      summary.errors++;
+    } finally {
+      if (!handedOff) {
+        if (addedInFlight) inFlight.delete(s.id);
+        if (releaseLock) releaseLock();
+      }
+    }
   }
 
   if (pending.length) await Promise.all(pending);
@@ -546,7 +701,11 @@ export async function runScheduleNow(
 ): Promise<{ schedule: Schedule; result: DeliveryResult }> {
   const sched = requireSchedule(ws, id);
   const inFlight = opts.inFlight;
-  if (inFlight?.has(id)) {
+  if (inFlight?.has(id) || isActiveCommandAlive(sched)) {
+    throw new ScheduleInFlightError(id);
+  }
+  const releaseLock = acquireRunLock(ws, id);
+  if (!releaseLock) {
     throw new ScheduleInFlightError(id);
   }
   inFlight?.add(id);
@@ -554,13 +713,28 @@ export async function runScheduleNow(
   const nowFn = opts.now ?? (() => Date.now());
   const deliverAgent = opts.deliverAgent ?? defaultDeliverAgent;
   const maxLogBytes = opts.maxLogBytes ?? MAX_SCHEDULE_LOG_BYTES;
-  const runCommand = opts.runCommand ?? ((w, cmd, s, env) => defaultRunCommand(w, cmd, s, env, maxLogBytes));
+  const runCommand =
+    opts.runCommand ??
+    ((w, cmd, s, env) =>
+      defaultRunCommand(w, cmd, s, env, maxLogBytes, {
+        unref: false,
+        onSpawn: (pid, stamp) => {
+          updateScheduleState(w, s.id, (cur) => ({ ...cur, activePid: pid, activeStamp: stamp }));
+        },
+      }));
   const envFn = opts.env ?? (() => ({ ...process.env }));
 
   let result: DeliveryResult;
   try {
     if (sched.target.type === "agent") {
       result = await deliverAgent(ws, sched.target.agent, sched.target.prompt, sched, envFn());
+      if (result.status === "busy-retry") {
+        const base = (result.error ?? `${sched.target.agent} is busy`).replace(/;?\s*will retry.*$/i, "").trim();
+        result = {
+          status: "busy-retry",
+          error: `${base} (manual run not auto-retried; try again when idle)`,
+        };
+      }
     } else {
       result = await runCommand(ws, sched.target.command, sched, envFn());
     }
@@ -568,11 +742,13 @@ export async function runScheduleNow(
     result = { status: "error", error: (e as Error)?.message ?? String(e) };
   } finally {
     inFlight?.delete(id);
+    releaseLock();
   }
 
   const doneAt = new Date(nowFn()).toISOString();
   const updated = updateScheduleState(ws, id, (cur) => ({
     ...cur,
+    ...(sched.target.type === "command" ? { activePid: null, activeStamp: null } : {}),
     lastRunAt: doneAt,
     lastStatus: result.status,
     lastError: result.error ?? null,

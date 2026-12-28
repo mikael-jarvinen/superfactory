@@ -1,5 +1,9 @@
 // Schedules Web UI: CRUD, live cron preview, Run Now, toggle, expandable run history, and built-in watchers.
 let latestData = null;
+let lastSchedulesKey = null;
+let lastWatchersKey = null;
+let editingSchedule = null;
+let initialRunAtLocal = '';
 const openDetails = new Set();
 
 function fmtTime(iso, tz) {
@@ -50,6 +54,10 @@ function renderUserSchedules(d) {
   const countEl = document.getElementById('user-count');
   const enabledCount = list.filter((s) => s.enabled).length;
   countEl.textContent = `${enabledCount} active / ${list.length} total`;
+
+  const renderKey = JSON.stringify({ tz: d.timezone, schedules: list });
+  if (renderKey === lastSchedulesKey) return;
+  lastSchedulesKey = renderKey;
 
   const root = document.getElementById('user-list');
   if (!list.length) {
@@ -135,6 +143,10 @@ function renderSystemWatchers(d) {
     ? `scheduler pid ${sw.pid} · every ${sw.checkSeconds}s`
     : 'scheduler daemon not running';
 
+  const watchersKey = JSON.stringify(sw);
+  if (watchersKey === lastWatchersKey) return;
+  lastWatchersKey = watchersKey;
+
   const root = document.getElementById('system-list');
   const jobs = sw.jobs || [];
   if (!jobs.length) {
@@ -171,14 +183,15 @@ function toLocalDatetimeInput(iso) {
   const d = iso ? new Date(iso) : new Date(Date.now() + 3600_000);
   if (Number.isNaN(d.getTime())) return '';
   const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const base = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return d.getSeconds() ? `${base}:${pad(d.getSeconds())}` : base;
 }
 
 function syncRunAtMin() {
   const input = document.getElementById('f-runat');
   const catchUp = Number(document.getElementById('f-catchup').value || 0);
   const enabled = document.getElementById('f-enabled').checked;
-  if (enabled && catchUp <= 0) {
+  if (!input.disabled && enabled && catchUp <= 0) {
     input.min = toLocalDatetimeInput(new Date().toISOString());
   } else {
     input.removeAttribute('min');
@@ -187,17 +200,27 @@ function syncRunAtMin() {
 
 function syncFormVisibility() {
   const kind = document.getElementById('f-kind').value;
-  document.getElementById('recurring-fields').hidden = kind !== 'recurring';
-  document.getElementById('once-fields').hidden = kind !== 'once';
+  const isRecurring = kind === 'recurring';
+  document.getElementById('recurring-fields').hidden = !isRecurring;
+  document.getElementById('once-fields').hidden = isRecurring;
+  document.getElementById('f-cron').disabled = !isRecurring;
+  document.getElementById('f-tz').disabled = !isRecurring;
+  document.getElementById('f-runat').disabled = isRecurring;
   const ttype = document.getElementById('f-target-type').value;
-  document.getElementById('agent-field').hidden = ttype !== 'agent';
-  document.getElementById('prompt-field').hidden = ttype !== 'agent';
-  document.getElementById('command-field').hidden = ttype !== 'command';
+  const isAgent = ttype === 'agent';
+  document.getElementById('agent-field').hidden = !isAgent;
+  document.getElementById('prompt-field').hidden = !isAgent;
+  document.getElementById('command-field').hidden = isAgent;
+  document.getElementById('f-agent').disabled = !isAgent;
+  document.getElementById('f-prompt').disabled = !isAgent;
+  document.getElementById('f-command').disabled = isAgent;
   syncRunAtMin();
 }
 
 let previewTimer = null;
+let previewSeq = 0;
 async function updateCronPreview() {
+  const seq = ++previewSeq;
   const box = document.getElementById('cron-preview');
   const cron = document.getElementById('f-cron').value.trim();
   const tz = document.getElementById('f-tz').value.trim() || latestData?.timezone || 'UTC';
@@ -209,11 +232,13 @@ async function updateCronPreview() {
   try {
     const q = new URLSearchParams({ cron, tz, count: '3' });
     const data = await getJSON(`/api/schedules/preview?${q}`);
+    if (seq !== previewSeq) return;
     box.className = 'preview-box';
     box.innerHTML = `Next runs in <b>${esc(data.timezone)}</b>:<ul>${(data.next || []).map((t) =>
       `<li>${esc(fmtTime(t, data.timezone))} (${esc(fmtRelative(t))})</li>`
     ).join('')}</ul>`;
   } catch (e) {
+    if (seq !== previewSeq) return;
     box.className = 'preview-box err';
     box.textContent = e.message || 'Invalid cron expression';
   }
@@ -228,13 +253,15 @@ function openModal(sched) {
   const modal = document.getElementById('sched-modal');
   const errEl = document.getElementById('form-error');
   errEl.hidden = true;
+  editingSchedule = sched ? { ...sched } : null;
+  initialRunAtLocal = sched?.runAt ? toLocalDatetimeInput(sched.runAt) : '';
   document.getElementById('modal-title').textContent = sched ? `Edit Schedule: ${sched.id}` : 'New Schedule';
   document.getElementById('f-id').value = sched ? sched.id : '';
   document.getElementById('f-name').value = sched ? sched.name : '';
   document.getElementById('f-kind').value = sched ? sched.kind : 'recurring';
   document.getElementById('f-cron').value = sched?.cron || '30 8 * * 1-5';
   document.getElementById('f-tz').value = sched?.timezone || latestData?.timezone || 'UTC';
-  document.getElementById('f-runat').value = toLocalDatetimeInput(sched?.runAt);
+  document.getElementById('f-runat').value = sched?.runAt ? initialRunAtLocal : toLocalDatetimeInput();
   document.getElementById('f-catchup').value = String(sched?.catchUpMinutes ?? 0);
   document.getElementById('f-enabled').checked = sched ? Boolean(sched.enabled) : true;
   const targetType = sched?.target?.type || 'agent';
@@ -283,19 +310,25 @@ addEventListener('DOMContentLoaded', () => {
     const targetType = document.getElementById('f-target-type').value;
     const payload = {
       name: document.getElementById('f-name').value.trim(),
-      kind,
       catchUpMinutes: Number(document.getElementById('f-catchup').value || 0),
       enabled: document.getElementById('f-enabled').checked,
       target: targetType === 'agent'
         ? { type: 'agent', agent: document.getElementById('f-agent').value, prompt: document.getElementById('f-prompt').value }
         : { type: 'command', command: document.getElementById('f-command').value.trim() },
     };
+    const isEdit = Boolean(id && editingSchedule);
+    const kindChanged = !isEdit || kind !== editingSchedule.kind;
+    if (kindChanged) payload.kind = kind;
     if (kind === 'recurring') {
-      payload.cron = document.getElementById('f-cron').value.trim();
-      payload.timezone = document.getElementById('f-tz').value.trim();
+      const cronVal = document.getElementById('f-cron').value.trim();
+      const tzVal = document.getElementById('f-tz').value.trim();
+      if (kindChanged || cronVal !== (editingSchedule.cron || '')) payload.cron = cronVal;
+      if (kindChanged || tzVal !== (editingSchedule.timezone || '')) payload.timezone = tzVal;
     } else {
       const localVal = document.getElementById('f-runat').value;
-      payload.runAt = localVal ? new Date(localVal).toISOString() : '';
+      if (kindChanged || localVal !== initialRunAtLocal) {
+        payload.runAt = localVal ? new Date(localVal).toISOString() : '';
+      }
     }
     const saveBtn = document.getElementById('modal-save');
     saveBtn.disabled = true;
@@ -333,7 +366,7 @@ addEventListener('DOMContentLoaded', () => {
       try {
         const res = await apiReq(`/api/schedules/${encodeURIComponent(id)}/run`, 'POST', {});
         const st = res.result?.status || 'ok';
-        showToast(`Run Now (${id}): ${st}${res.result?.error ? ` — ${res.result.error}` : ''}`, st === 'error');
+        showToast(`Run Now (${id}): ${st}${res.result?.error ? ` — ${res.result.error}` : ''}`, st !== 'ok');
         if (refreshTick) refreshTick();
       } catch (e) {
         showToast(`Run Now failed: ${e.message}`, true);

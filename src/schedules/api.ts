@@ -155,7 +155,7 @@ export async function schedulesApi(
         const existing = getSchedule(ws, id);
         if (!existing) return bad(`no schedule with id ${JSON.stringify(id)}`, 404);
         const { schedule, result } = await runScheduleNow(ws, id, runnerOpts);
-        return ok({ ok: result.status !== "error", schedule, result });
+        return ok({ ok: result.status === "ok", busy: result.status === "busy-retry", schedule, result });
       }
       return bad("not found", 404);
     }
