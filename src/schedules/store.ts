@@ -86,7 +86,9 @@ const MAX_COMMAND = 20_000;
 export const schedulesDir = (ws: Workspace) => join(ws.stateDir, "schedules");
 const locksDir = (ws: Workspace) => join(schedulesDir(ws), ".locks");
 export const scheduleFile = (ws: Workspace, id: string) => join(schedulesDir(ws), `${id}.json`);
-const lockFile = (ws: Workspace, id: string) => join(locksDir(ws), `${id}.lock`);
+export const scheduleLockFile = (ws: Workspace, id: string) => join(locksDir(ws), `${id}.lock`);
+export const scheduleLogFile = (ws: Workspace, id: string) => join(ws.logsDir, `schedule-${id}.log`);
+const lockFile = scheduleLockFile;
 
 export function validateId(id: string): string {
   if (!ID_RE.test(id)) {
@@ -155,6 +157,18 @@ function validateIso(raw: unknown, label: string): string {
   const ms = Date.parse(raw);
   if (!Number.isFinite(ms)) throw new FactoryError(`${label} is not a valid ISO-8601 timestamp: ${JSON.stringify(raw)}`);
   return new Date(ms).toISOString();
+}
+
+const PAST_RUN_AT_GRACE_MS = 60_000;
+
+function validateOnceRunAt(runAtIso: string, now: Date, catchUpMinutes: number): void {
+  const runAtMs = Date.parse(runAtIso);
+  const graceMs = Math.max(PAST_RUN_AT_GRACE_MS, Math.max(0, catchUpMinutes) * 60_000);
+  if (runAtMs < now.getTime() - graceMs) {
+    throw new FactoryError(
+      `runAt (${runAtIso}) is in the past; pick a future time or set catchUpMinutes to cover it`,
+    );
+  }
 }
 
 export function computeNextDue(
@@ -237,6 +251,9 @@ export function createSchedule(ws: Workspace, input: CreateScheduleInput): Sched
     nextCronDue(cron, timezone, now);
   } else {
     runAt = validateIso(input.runAt, "runAt");
+    if (enabled) {
+      validateOnceRunAt(runAt, now, catchUpMinutes);
+    }
   }
 
   let id: string;
@@ -315,6 +332,9 @@ export function editSchedule(ws: Workspace, id: string, patch: EditScheduleInput
     } else {
       const nextRunAt = patch.runAt ?? cur.runAt;
       runAt = validateIso(nextRunAt, "runAt");
+      if (patch.runAt !== undefined || (enabled && (patch.enabled === true || patch.kind !== undefined || cur.completed))) {
+        validateOnceRunAt(runAt, now, catchUpMinutes);
+      }
       if (patch.runAt !== undefined || (patch.enabled === true && cur.completed)) {
         completed = false;
       }
@@ -351,14 +371,30 @@ export function editSchedule(ws: Workspace, id: string, patch: EditScheduleInput
   });
 }
 
+function unlinkIfExists(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+}
+
 export function deleteSchedule(ws: Workspace, id: string): boolean {
   validateId(id);
-  return withLock(lockFile(ws, id), () => {
-    const file = scheduleFile(ws, id);
+  const file = scheduleFile(ws, id);
+  if (!existsSync(file)) return false;
+  const removed = withLock(lockFile(ws, id), () => {
     if (!existsSync(file)) return false;
     unlinkSync(file);
     return true;
   });
+  if (removed) {
+    unlinkIfExists(lockFile(ws, id));
+    const logPath = scheduleLogFile(ws, id);
+    unlinkIfExists(logPath);
+    unlinkIfExists(`${logPath}.1`);
+  }
+  return removed;
 }
 
 // Atomic read-modify-write helper for the runner to persist state transitions safely.

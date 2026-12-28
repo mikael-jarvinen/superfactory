@@ -174,6 +174,17 @@ function toLocalDatetimeInput(iso) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function syncRunAtMin() {
+  const input = document.getElementById('f-runat');
+  const catchUp = Number(document.getElementById('f-catchup').value || 0);
+  const enabled = document.getElementById('f-enabled').checked;
+  if (enabled && catchUp <= 0) {
+    input.min = toLocalDatetimeInput(new Date().toISOString());
+  } else {
+    input.removeAttribute('min');
+  }
+}
+
 function syncFormVisibility() {
   const kind = document.getElementById('f-kind').value;
   document.getElementById('recurring-fields').hidden = kind !== 'recurring';
@@ -182,6 +193,7 @@ function syncFormVisibility() {
   document.getElementById('agent-field').hidden = ttype !== 'agent';
   document.getElementById('prompt-field').hidden = ttype !== 'agent';
   document.getElementById('command-field').hidden = ttype !== 'command';
+  syncRunAtMin();
 }
 
 let previewTimer = null;
@@ -252,6 +264,8 @@ addEventListener('DOMContentLoaded', () => {
   document.getElementById('f-target-type').addEventListener('change', syncFormVisibility);
   document.getElementById('f-cron').addEventListener('input', scheduleCronPreview);
   document.getElementById('f-tz').addEventListener('input', scheduleCronPreview);
+  document.getElementById('f-catchup').addEventListener('input', syncRunAtMin);
+  document.getElementById('f-enabled').addEventListener('change', syncRunAtMin);
 
   document.querySelectorAll('.chip[data-cron]').forEach((btn) => {
     btn.addEventListener('click', () => {

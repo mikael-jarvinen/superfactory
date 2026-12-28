@@ -159,11 +159,20 @@ export async function runScheduler(ws: Workspace, opts: RunOptions = {}): Promis
     runs[j.label] = { ...prev, due: j.runAtLoad ? new Date(0).toISOString() : (prev?.due ?? nextDue(j.calendar, new Date()).toISOString()) };
   }
 
-  // Shared with the board, so the lead's transcripts are read from the start once, not twice.
+  // Shared with the board, so the lead's transcripts are read from the start once, not twice,
+  // and in-flight user schedules are coordinated between scheduled ticks and Run Now.
   const receipts = opts.board?.receipts ?? new Receipts();
-  const board: ServeOptions = { ...opts.board, receipts };
+  const scheduleInFlight = opts.board?.scheduleRunner?.inFlight ?? new Set<string>();
+  const board: ServeOptions = {
+    ...opts.board,
+    receipts,
+    scheduleRunner: {
+      ...opts.board?.scheduleRunner,
+      inFlight: scheduleInFlight,
+      env: opts.board?.scheduleRunner?.env ?? jobEnv,
+    },
+  };
   const unanswered = watchdog(ws, { staleMinutes: opts.unansweredMinutes ?? 12, checkSeconds, receipts }, log);
-  const scheduleInFlight = new Set<string>();
 
   let checking = false;
   async function check() {
@@ -193,7 +202,14 @@ export async function runScheduler(ws: Workspace, opts: RunOptions = {}): Promis
       }
       writeState();
       try {
-        await tickSchedules(ws, { checkSeconds, env: jobEnv, log, inFlight: scheduleInFlight });
+        await tickSchedules(ws, {
+          checkSeconds,
+          env: jobEnv,
+          log,
+          inFlight: scheduleInFlight,
+          awaitCommands: false,
+          awaitDeliveries: false,
+        });
       } catch (e) {
         log(`user schedules tick failed: ${(e as Error).stack ?? e}`);
       }

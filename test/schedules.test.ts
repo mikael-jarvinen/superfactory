@@ -8,7 +8,7 @@ import { verdict as guardVerdict, type GuardContext } from "../src/hooks/guard.j
 import { stateFile } from "../src/scheduler/state.js";
 import { nextCronDue, nextCronOccurrences, parseCron, validateTimezone, zonedParts } from "../src/schedules/cron.js";
 import { runScheduleCrud } from "../src/schedules/cli.js";
-import { runScheduleNow, tickSchedules, type DeliveryResult } from "../src/schedules/runner.js";
+import { defaultDeliverAgent, runScheduleNow, ScheduleInFlightError, tickSchedules, type DeliveryResult } from "../src/schedules/runner.js";
 import {
   createSchedule,
   deleteSchedule,
@@ -17,6 +17,8 @@ import {
   listSchedules,
   MAX_RUNS,
   scheduleFile,
+  scheduleLockFile,
+  scheduleLogFile,
   updateScheduleState,
 } from "../src/schedules/store.js";
 import { renderSettings } from "../src/settings.js";
@@ -74,6 +76,18 @@ test("cron nextCronDue handles Europe/Helsinki DST spring-forward and fall-back"
   assert.equal(first330.toISOString(), "2026-10-25T00:30:00.000Z");
   const next330 = nextCronDue("30 3 * * *", "Europe/Helsinki", first330);
   assert.equal(next330.toISOString(), "2026-10-26T01:30:00.000Z");
+
+  // Multi-minute-per-hour cron during fall-back hour (`0,30 3 * * *`) must NOT repeat 03:00 or 03:30 on 2nd pass.
+  const multi = nextCronOccurrences("0,30 3 * * *", "Europe/Helsinki", 4, new Date("2026-10-24T22:00:00Z"));
+  assert.deepEqual(
+    multi.map((d) => d.toISOString()),
+    [
+      "2026-10-25T00:00:00.000Z", // Sun 03:00 EEST (1st pass)
+      "2026-10-25T00:30:00.000Z", // Sun 03:30 EEST (1st pass)
+      "2026-10-26T01:00:00.000Z", // Mon 03:00 EET (skipped Sun 01:00Z & 01:30Z 2nd pass)
+      "2026-10-26T01:30:00.000Z", // Mon 03:30 EET
+    ],
+  );
 
   // Daily 08:30 shifts from 05:30 UTC on Oct 24 to 06:30 UTC on Oct 25.
   const oct24 = nextCronDue("30 8 * * *", "Europe/Helsinki", new Date("2026-10-24T05:00:00Z"));
@@ -614,6 +628,319 @@ test("board serves /schedules and /api/schedules CRUD, preview, run-now, and sys
     assert.equal(delRes.status, 200);
     const missing = await fetch(`${board.url}/api/schedules/api-sched`);
     assert.equal(missing.status, 404);
+  } finally {
+    await board.close();
+  }
+});
+
+// ---------------------------------------------------------------- Round 1 review fixes coverage
+
+test("defaultDeliverAgent runs asynchronously in child worker without blocking the event loop", async () => {
+  const ws = makeWs();
+  const s = createSchedule(ws, {
+    id: "async-deliver",
+    name: "Async Deliver",
+    kind: "recurring",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    target: { type: "agent", agent: "ada", prompt: "ping" },
+    now: new Date("2026-06-01T08:00:00Z"),
+  });
+
+  // Verify child worker executes and returns structured DeliveryResult asynchronously while event loop stays alive.
+  let timerTicks = 0;
+  const interval = setInterval(() => { timerTicks++; }, 5);
+  try {
+    const res = await defaultDeliverAgent(ws, "nonexistent-agent", "ping", s);
+    assert.equal(res.status, "error");
+    assert.match(res.error ?? "", /no fleet agent named "nonexistent-agent"/);
+    assert.ok(timerTicks >= 1, "event loop stayed responsive while worker child ran");
+  } finally {
+    clearInterval(interval);
+  }
+});
+
+test("concurrent disable or timing edit during in-flight delivery is not clobbered on settle", async () => {
+  const ws = makeWs();
+  const baseNow = new Date("2026-06-01T08:00:00Z");
+  createSchedule(ws, {
+    id: "disable-mid",
+    name: "Disable Mid-Flight",
+    kind: "recurring",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    target: { type: "agent", agent: "ada", prompt: "hello" },
+    now: baseNow,
+  });
+  createSchedule(ws, {
+    id: "edit-mid",
+    name: "Edit Mid-Flight",
+    kind: "recurring",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    target: { type: "agent", agent: "ada", prompt: "hello" },
+    now: baseNow,
+  });
+
+  await tickSchedules(ws, {
+    now: () => Date.parse("2026-06-01T09:00:05Z"),
+    deliverAgent: async (_w, _a, _p, sched) => {
+      if (sched.id === "disable-mid") {
+        editSchedule(ws, "disable-mid", { enabled: false, now: new Date("2026-06-01T09:00:06Z") });
+      } else if (sched.id === "edit-mid") {
+        editSchedule(ws, "edit-mid", { cron: "30 14 * * *", now: new Date("2026-06-01T09:00:06Z") });
+      }
+      return { status: "ok", detail: "sent" };
+    },
+  });
+
+  const disabled = getSchedule(ws, "disable-mid")!;
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.nextDueAt, null, "disabling mid-delivery must keep nextDueAt null");
+  assert.equal(disabled.lastStatus, "ok", "run result is still recorded");
+  assert.equal(disabled.runs.length, 1);
+
+  const edited = getSchedule(ws, "edit-mid")!;
+  assert.equal(edited.cron, "30 14 * * *");
+  assert.equal(edited.nextDueAt, "2026-06-01T14:30:00.000Z", "editing cron mid-delivery must preserve new nextDueAt");
+  assert.equal(edited.lastStatus, "ok");
+  assert.equal(edited.runs.length, 1);
+});
+
+test("shared inFlight prevents overlapping tickSchedules and runScheduleNow (HTTP 409 on conflict)", async () => {
+  const ws = makeWs();
+  createSchedule(ws, {
+    id: "overlap-test",
+    name: "Overlap Test",
+    kind: "recurring",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    target: { type: "agent", agent: "ada", prompt: "work" },
+    now: new Date("2026-06-01T08:00:00Z"),
+  });
+
+  let releaseDelivery!: () => void;
+  const gate = new Promise<void>((r) => { releaseDelivery = r; });
+  let deliverCalls = 0;
+  const sharedInFlight = new Set<string>();
+
+  const board = await serve(ws, {
+    port: 0,
+    plan: null,
+    scheduleRunner: {
+      inFlight: sharedInFlight,
+      deliverAgent: async () => {
+        deliverCalls++;
+        await gate;
+        return { status: "ok", detail: "done" };
+      },
+    },
+  });
+
+  try {
+    const sameSiteHeaders = { "Content-Type": "application/json", Origin: board.url };
+    // Start a Run Now request that stays in flight
+    const firstReq = fetch(`${board.url}/api/schedules/overlap-test/run`, {
+      method: "POST",
+      headers: sameSiteHeaders,
+      body: JSON.stringify({}),
+    });
+    // Wait until deliverAgent has started
+    while (deliverCalls === 0) await new Promise((r) => setTimeout(r, 10));
+
+    // Rapid second Run Now must be rejected with 409
+    const secondRes = await fetch(`${board.url}/api/schedules/overlap-test/run`, {
+      method: "POST",
+      headers: sameSiteHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(secondRes.status, 409);
+
+    // Direct runScheduleNow with same inFlight throws ScheduleInFlightError
+    await assert.rejects(
+      () => runScheduleNow(ws, "overlap-test", { inFlight: sharedInFlight }),
+      ScheduleInFlightError,
+    );
+
+    // Scheduled tick while in flight skips the schedule cleanly
+    const tickRes = await tickSchedules(ws, {
+      now: () => Date.parse("2026-06-01T09:00:05Z"),
+      inFlight: sharedInFlight,
+      deliverAgent: () => { deliverCalls++; return { status: "ok" }; },
+    });
+    assert.equal(tickRes.started, 0);
+    assert.equal(deliverCalls, 1);
+
+    releaseDelivery();
+    const firstRes = await firstReq;
+    assert.equal(firstRes.status, 200);
+    assert.equal(sharedInFlight.size, 0);
+  } finally {
+    await board.close();
+  }
+});
+
+test("past runAt is rejected on create and re-enable unless covered by catchUpMinutes", async () => {
+  const ws = makeWs();
+  const baseNow = new Date("2026-06-01T10:00:00Z");
+
+  // Creating an enabled one-time schedule in the past is rejected
+  assert.throws(
+    () => createSchedule(ws, {
+      id: "past-once",
+      name: "Past Once",
+      kind: "once",
+      runAt: "2026-06-01T09:00:00Z",
+      target: { type: "agent", agent: "ada", prompt: "hi" },
+      now: baseNow,
+    }),
+    /in the past/,
+  );
+
+  // Allowed when explicitly covered by catchUpMinutes
+  const covered = createSchedule(ws, {
+    id: "past-covered",
+    name: "Past Covered",
+    kind: "once",
+    runAt: "2026-06-01T09:30:00Z",
+    catchUpMinutes: 60,
+    target: { type: "agent", agent: "ada", prompt: "hi" },
+    now: baseNow,
+  });
+  assert.equal(covered.nextDueAt, "2026-06-01T09:30:00.000Z");
+
+  // Fire a future one-time schedule so it completes, then try to re-enable without updating runAt
+  createSchedule(ws, {
+    id: "completed-once",
+    name: "Completed Once",
+    kind: "once",
+    runAt: "2026-06-01T10:05:00Z",
+    target: { type: "agent", agent: "ada", prompt: "run" },
+    now: baseNow,
+  });
+  await tickSchedules(ws, {
+    now: () => Date.parse("2026-06-01T10:05:10Z"),
+    deliverAgent: () => ({ status: "ok" }),
+  });
+  assert.equal(getSchedule(ws, "completed-once")!.completed, true);
+
+  assert.throws(
+    () => editSchedule(ws, "completed-once", { enabled: true, now: new Date("2026-06-01T11:00:00Z") }),
+    /in the past/,
+  );
+
+  // Updating runAt to a future time re-enables cleanly
+  const reenabled = editSchedule(ws, "completed-once", {
+    enabled: true,
+    runAt: "2026-06-01T12:00:00Z",
+    now: new Date("2026-06-01T11:00:00Z"),
+  });
+  assert.equal(reenabled.enabled, true);
+  assert.equal(reenabled.completed, false);
+  assert.equal(reenabled.nextDueAt, "2026-06-01T12:00:00.000Z");
+});
+
+test("background tickSchedules reports started accurately without post-return summary mutation", async () => {
+  const ws = makeWs();
+  createSchedule(ws, {
+    id: "bg-agent",
+    name: "BG Agent",
+    kind: "recurring",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    target: { type: "agent", agent: "ada", prompt: "hi" },
+    now: new Date("2026-06-01T08:00:00Z"),
+  });
+
+  let finish!: () => void;
+  const gate = new Promise<void>((r) => { finish = r; });
+  const inFlight = new Set<string>();
+  const summary = await tickSchedules(ws, {
+    now: () => Date.parse("2026-06-01T09:00:05Z"),
+    inFlight,
+    awaitDeliveries: false,
+    deliverAgent: async () => {
+      await gate;
+      return { status: "ok" };
+    },
+  });
+
+  assert.equal(summary.started, 1);
+  assert.equal(summary.fired, 0);
+  assert.equal(inFlight.has("bg-agent"), true);
+
+  finish();
+  while (inFlight.size > 0) await new Promise((r) => setTimeout(r, 10));
+  // Summary returned earlier must NOT have been mutated after tickSchedules returned
+  assert.equal(summary.fired, 0);
+  assert.equal(getSchedule(ws, "bg-agent")!.lastStatus, "ok");
+});
+
+test("command logs include timestamped delimiters, rotate at size cap, and deleteSchedule cleans lock and logs", async () => {
+  const ws = makeWs();
+  createSchedule(ws, {
+    id: "log-rot",
+    name: "Log Rotation",
+    kind: "recurring",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    target: { type: "command", command: "echo line-payload-0123456789" },
+    now: new Date("2026-06-01T08:00:00Z"),
+  });
+
+  await runScheduleNow(ws, "log-rot", { maxLogBytes: 80 });
+  const logPath = scheduleLogFile(ws, "log-rot");
+  const firstContent = readFileSync(logPath, "utf8");
+  assert.match(firstContent, /=== \d{4}-\d{2}-\d{2}T.* schedule log-rot \(Log Rotation\) ===/);
+  assert.match(firstContent, /line-payload-0123456789/);
+
+  // Second run triggers rotation since first run already exceeded 80 bytes
+  await runScheduleNow(ws, "log-rot", { maxLogBytes: 80 });
+  assert.ok(existsSync(`${logPath}.1`), "rotated log backup .1 exists");
+
+  assert.ok(existsSync(scheduleLockFile(ws, "log-rot")));
+  assert.equal(deleteSchedule(ws, "log-rot"), true);
+  assert.equal(existsSync(scheduleLockFile(ws, "log-rot")), false, "lock file cleaned up on delete");
+  assert.equal(existsSync(logPath), false, "log file cleaned up on delete");
+  assert.equal(existsSync(`${logPath}.1`), false, "rotated log backup cleaned up on delete");
+});
+
+test("schedules API returns 400 on malformed URL encoding and invalid PATCH catchUpMinutes", async () => {
+  const ws = makeWs();
+  createSchedule(ws, {
+    id: "api-val",
+    name: "API Validation",
+    kind: "recurring",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    catchUpMinutes: 15,
+    target: { type: "agent", agent: "ada", prompt: "hi" },
+    now: new Date("2026-06-01T08:00:00Z"),
+  });
+
+  const board = await serve(ws, { port: 0, plan: null });
+  try {
+    const sameSiteHeaders = { "Content-Type": "application/json", Origin: board.url };
+
+    const badUri = await fetch(`${board.url}/api/schedules/%E0%A4%A`);
+    assert.equal(badUri.status, 400);
+
+    const patchEmpty = await fetch(`${board.url}/api/schedules/api-val`, {
+      method: "PATCH",
+      headers: sameSiteHeaders,
+      body: JSON.stringify({ catchUpMinutes: "" }),
+    });
+    assert.equal(patchEmpty.status, 400);
+
+    const patchNull = await fetch(`${board.url}/api/schedules/api-val`, {
+      method: "PATCH",
+      headers: sameSiteHeaders,
+      body: JSON.stringify({ catchUpMinutes: null }),
+    });
+    assert.equal(patchNull.status, 400);
+
+    // Original catchUpMinutes unchanged
+    assert.equal(getSchedule(ws, "api-val")!.catchUpMinutes, 15);
   } finally {
     await board.close();
   }

@@ -5,7 +5,7 @@ import { readState } from "../scheduler/state.js";
 import { FactoryError } from "../util.js";
 import type { Workspace } from "../workspace.js";
 import { defaultTimezone, nextCronOccurrences, validateTimezone } from "./cron.js";
-import { runScheduleNow, type RunnerOptions } from "./runner.js";
+import { runScheduleNow, ScheduleInFlightError, type RunnerOptions } from "./runner.js";
 import {
   createSchedule,
   deleteSchedule,
@@ -80,6 +80,13 @@ function parseTarget(raw: unknown): ScheduleTarget {
   throw new FactoryError(`target.type must be "agent" or "command"`);
 }
 
+function parseCatchUpField(raw: unknown, allowEmptyDefault: boolean): number {
+  if (allowEmptyDefault && (raw === undefined || raw === null || raw === "")) return 0;
+  if (typeof raw === "number") return raw;
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) return Number(raw.trim());
+  throw new FactoryError(`catchUpMinutes must be a non-negative integer, got ${JSON.stringify(raw)}`);
+}
+
 export async function schedulesApi(
   ws: Workspace,
   method: string,
@@ -92,7 +99,13 @@ export async function schedulesApi(
   if (!isSchedulesApi(path)) return null;
 
   const rest = path === "/api/schedules" ? "" : path.slice("/api/schedules/".length);
-  const segments = rest ? rest.split("/").map((seg) => decodeURIComponent(seg)) : [];
+  let segments: string[];
+  try {
+    segments = rest ? rest.split("/").map((seg) => decodeURIComponent(seg)) : [];
+  } catch (e) {
+    if (e instanceof URIError) return bad("invalid URL encoding", 400);
+    throw e;
+  }
 
   try {
     if (method === "GET") {
@@ -130,7 +143,7 @@ export async function schedulesApi(
           cron: typeof b.cron === "string" ? b.cron : undefined,
           timezone: typeof b.timezone === "string" && b.timezone.trim() ? b.timezone.trim() : undefined,
           runAt: typeof b.runAt === "string" ? b.runAt : undefined,
-          catchUpMinutes: b.catchUpMinutes === undefined || b.catchUpMinutes === null || b.catchUpMinutes === "" ? 0 : Number(b.catchUpMinutes),
+          catchUpMinutes: parseCatchUpField(b.catchUpMinutes, true),
           enabled: b.enabled === undefined ? true : Boolean(b.enabled),
           target: parseTarget(b.target),
           createdBy: ws.config.human.name,
@@ -158,7 +171,7 @@ export async function schedulesApi(
         ...(b.cron !== undefined ? { cron: typeof b.cron === "string" ? b.cron : "" } : {}),
         ...(b.timezone !== undefined ? { timezone: typeof b.timezone === "string" ? b.timezone : "" } : {}),
         ...(b.runAt !== undefined ? { runAt: typeof b.runAt === "string" ? b.runAt : "" } : {}),
-        ...(b.catchUpMinutes !== undefined ? { catchUpMinutes: Number(b.catchUpMinutes) } : {}),
+        ...(b.catchUpMinutes !== undefined ? { catchUpMinutes: parseCatchUpField(b.catchUpMinutes, false) } : {}),
         ...(b.enabled !== undefined ? { enabled: Boolean(b.enabled) } : {}),
         ...(b.target !== undefined ? { target: parseTarget(b.target) } : {}),
       });
@@ -174,6 +187,7 @@ export async function schedulesApi(
 
     return bad("method not allowed", 405);
   } catch (e) {
+    if (e instanceof ScheduleInFlightError) return bad(e.message, 409);
     if (e instanceof FactoryError) return bad(e.message, 400);
     throw e;
   }

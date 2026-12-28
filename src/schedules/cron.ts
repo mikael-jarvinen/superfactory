@@ -206,10 +206,21 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 // 8 years covers leap years (including century boundaries within normal ranges) without risking an infinite loop.
 const MAX_SEARCH_MS = 8 * 366 * DAY_MS;
+// Standard IANA DST fall-back shifts (1h, 30m e.g. Australia/Lord_Howe, 2h historical).
+const FALLBACK_SHIFTS_MS = [HOUR_MS, 30 * MINUTE_MS, 2 * HOUR_MS];
+
+// True when `ms` is on the second pass of a DST fall-back repeated wall-clock minute
+// (i.e. an earlier instant in the same timezone had the exact same local Y/M/D/H/m).
+export function isRepeatedFallBackMinute(ms: number, parts: ZonedParts, zone: string): boolean {
+  for (const shift of FALLBACK_SHIFTS_MS) {
+    if (sameLocalMinute(zonedParts(new Date(ms - shift), zone), parts)) return true;
+  }
+  return false;
+}
 
 // Next instant strictly after `after` matching `cron` in IANA timezone `tz`.
-// Skips a repeated DST fall-back minute if its local wall clock matches `after`'s local minute
-// (preventing daily/specific-hour schedules from double-firing on fall-back Sunday).
+// Skips any repeated DST fall-back wall-clock minute on its second pass so single- and
+// multi-minute-per-hour crons (e.g. `0,30 3 * * *`) never double-fire on fall-back Sunday.
 export function nextCronDue(expr: string | ParsedCron, tz: string, after: Date = new Date()): Date {
   const cron = typeof expr === "string" ? parseCron(expr) : expr;
   const zone = validateTimezone(tz);
@@ -237,7 +248,7 @@ export function nextCronDue(expr: string | ParsedCron, tz: string, after: Date =
       t += p.minute < 30 ? 15 * MINUTE_MS : MINUTE_MS;
       continue;
     }
-    if (cron.minutes.has(p.minute) && !sameLocalMinute(p, afterParts)) {
+    if (cron.minutes.has(p.minute) && !sameLocalMinute(p, afterParts) && !isRepeatedFallBackMinute(t, p, zone)) {
       return new Date(t);
     }
     t += MINUTE_MS;

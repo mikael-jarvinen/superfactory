@@ -657,6 +657,11 @@ export function serve(ws: Workspace, opts: ServeOptions = {}): Promise<Board> {
       (e: unknown) => json(res, 500, { ok: false, error: String((e as Error)?.message ?? e) }),
     );
 
+  const scheduleRunner: RunnerOptions = {
+    ...opts.scheduleRunner,
+    inFlight: opts.scheduleRunner?.inFlight ?? new Set<string>(),
+  };
+
   const replySchedules = (res: ServerResponse, p: ReturnType<typeof schedulesApi>) =>
     p.then(
       (r) => (r ? json(res, r.code, r.body) : send(res, 404, "not found", "text/plain; charset=utf-8")),
@@ -667,17 +672,17 @@ export function serve(ws: Workspace, opts: ServeOptions = {}): Promise<Board> {
     const path = (req.url ?? "/").split("?")[0] as string;
     if (isSchedulesApi(path)) {
       if (req.method === "GET" || req.method === "HEAD") {
-        replySchedules(res, schedulesApi(ws, "GET", req.url ?? "/", undefined, opts.scheduleRunner));
+        replySchedules(res, schedulesApi(ws, "GET", req.url ?? "/", undefined, scheduleRunner));
         return;
       }
       if (req.method === "POST" || req.method === "PATCH" || req.method === "DELETE") {
         if (!sameSite(req)) return json(res, 403, { ok: false, error: "refused: not from the board" });
         if (req.method === "DELETE") {
-          replySchedules(res, schedulesApi(ws, "DELETE", req.url ?? "/", undefined, opts.scheduleRunner));
+          replySchedules(res, schedulesApi(ws, "DELETE", req.url ?? "/", undefined, scheduleRunner));
           return;
         }
         readJson(req, res, (body) => {
-          replySchedules(res, schedulesApi(ws, req.method as string, req.url ?? "/", body, opts.scheduleRunner));
+          replySchedules(res, schedulesApi(ws, req.method as string, req.url ?? "/", body, scheduleRunner));
         });
         return;
       }

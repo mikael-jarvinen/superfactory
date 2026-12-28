@@ -41,7 +41,7 @@ import { type HookName, type HookResult, HOOKS } from "./settings.js";
 import { schedule } from "./scheduler/index.js";
 import { render } from "./scheduler/launchd.js";
 import { runScheduler } from "./scheduler/run.js";
-import { runScheduleCrud, SCHEDULE_CRUD_USAGE, SCHEDULE_CRUD_VERBS } from "./schedules/cli.js";
+import { runScheduleCrud, runScheduleDeliverWorker, SCHEDULE_CRUD_USAGE, SCHEDULE_CRUD_VERBS } from "./schedules/cli.js";
 import { cmdStack, STACK_USAGE } from "./stacks/command.js";
 import { cmdTicket, cmdWiki, TICKET_USAGE } from "./tickets/cli.js";
 import { exportStacks, releaseForReview, slotless, startBoot } from "./stacks/engine.js";
@@ -1183,6 +1183,9 @@ function cmdWatch(ws: Workspace, argv: string[]): number {
 
 function cmdSchedule(ws: Workspace, argv: string[]): number | Promise<number> {
   const first = argv[0];
+  if (first === "_deliver") {
+    return runScheduleDeliverWorker(ws);
+  }
   if (first && SCHEDULE_CRUD_VERBS.has(first)) {
     return runScheduleCrud(ws, first, argv.slice(1));
   }

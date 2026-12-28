@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { FactoryError } from "../util.js";
 import type { Workspace } from "../workspace.js";
-import { runScheduleNow, type RunnerOptions } from "./runner.js";
+import { deliverAgentSync, runScheduleNow, type RunnerOptions } from "./runner.js";
 import {
   createSchedule,
   deleteSchedule,
@@ -114,6 +114,18 @@ function formatDetail(s: Schedule): string {
     }
   }
   return lines.join("\n");
+}
+
+export async function runScheduleDeliverWorker(ws: Workspace, out: (line: string) => void = console.log): Promise<number> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  const payload = JSON.parse(raw) as { agentName: string; prompt: string; sched: Schedule };
+  const result = deliverAgentSync(ws, payload.agentName, payload.prompt, payload.sched);
+  out(JSON.stringify(result));
+  return 0;
 }
 
 export const SCHEDULE_CRUD_VERBS = new Set(["list", "show", "create", "edit", "enable", "disable", "delete", "run-now"]);
