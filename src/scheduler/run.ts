@@ -14,6 +14,7 @@ import { cleanUp } from "./leftovers.js";
 import { deliver } from "../watchers/relay.js";
 import { watchdog } from "./watchdog.js";
 import { type JobRun, readState, stateFile } from "./state.js";
+import { tickSchedules } from "../schedules/runner.js";
 
 export interface RunOptions {
   checkSeconds?: number;
@@ -162,6 +163,7 @@ export async function runScheduler(ws: Workspace, opts: RunOptions = {}): Promis
   const receipts = opts.board?.receipts ?? new Receipts();
   const board: ServeOptions = { ...opts.board, receipts };
   const unanswered = watchdog(ws, { staleMinutes: opts.unansweredMinutes ?? 12, checkSeconds, receipts }, log);
+  const scheduleInFlight = new Set<string>();
 
   let checking = false;
   async function check() {
@@ -190,6 +192,11 @@ export async function runScheduler(ws: Workspace, opts: RunOptions = {}): Promis
         r.due = nextDue(j.calendar, new Date(Math.max(Date.now(), due))).toISOString();
       }
       writeState();
+      try {
+        await tickSchedules(ws, { checkSeconds, env: jobEnv, log, inFlight: scheduleInFlight });
+      } catch (e) {
+        log(`user schedules tick failed: ${(e as Error).stack ?? e}`);
+      }
       try {
         unanswered();
       } catch (e) {

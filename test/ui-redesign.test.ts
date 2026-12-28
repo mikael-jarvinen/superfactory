@@ -24,6 +24,7 @@ test("every board page loads base.css and common.js, which populates the unified
     ["wiki.html", "/wiki"],
     ["analytics.html", "/analytics"],
     ["github.html", "/github"],
+    ["schedules.html", "/schedules"],
   ];
   for (const [file, path] of pages) {
     const html = readStatic(file);
@@ -46,9 +47,9 @@ test("every board page loads base.css and common.js, which populates the unified
 
     assert.ok(dom.window.document.querySelector("header .brand .mark svg"), `${file} renders brand mark SVG`);
     const hrefs = [...dom.window.document.querySelectorAll("header nav a")].map((a) => a.getAttribute("href"));
-    assert.deepEqual(hrefs, ["/", "/messages", "/analytics", "/github", "/pages"], `${file} has unified nav`);
+    assert.deepEqual(hrefs, ["/", "/messages", "/analytics", "/github", "/schedules", "/pages"], `${file} has unified nav`);
     const active = dom.window.document.querySelector("header nav a.on")?.getAttribute("href") ?? null;
-    assert.equal(active, ["/", "/messages", "/analytics", "/github", "/pages"].includes(path) ? path : null);
+    assert.equal(active, ["/", "/messages", "/analytics", "/github", "/schedules", "/pages"].includes(path) ? path : null);
   }
 });
 
@@ -99,7 +100,7 @@ test("/pages index renders unified shell, serves pages.css, escapes metadata, an
   // Before common.js runs, SSR HTML already renders the brand mark SVG and full navigation shell
   assert.ok(dom.window.document.querySelector("header .brand .mark svg"), "/pages SSR renders brand mark SVG without JS");
   const ssrHrefs = [...dom.window.document.querySelectorAll("header nav a")].map((a) => a.getAttribute("href"));
-  assert.deepEqual(ssrHrefs, ["/", "/messages", "/analytics", "/github", "/pages"], "/pages SSR renders core nav without JS");
+  assert.deepEqual(ssrHrefs, ["/", "/messages", "/analytics", "/github", "/schedules", "/pages"], "/pages SSR renders core nav without JS");
   assert.equal(dom.window.document.querySelector("header nav a.on")?.getAttribute("href"), "/pages");
 
   Object.assign(dom.window, {
@@ -109,7 +110,7 @@ test("/pages index renders unified shell, serves pages.css, escapes metadata, an
   new vm.Script(readStatic("common.js"), { filename: "common.js" }).runInContext(dom.getInternalVMContext());
   dom.window.document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
   const hrefs = [...dom.window.document.querySelectorAll("header nav a")].map((a) => a.getAttribute("href"));
-  assert.deepEqual(hrefs, ["/", "/messages", "/analytics", "/github", "/pages"], "common.js does not duplicate SSR nav links");
+  assert.deepEqual(hrefs, ["/", "/messages", "/analytics", "/github", "/schedules", "/pages"], "common.js does not duplicate SSR nav links");
   assert.equal(dom.window.document.querySelectorAll("header .brand .mark svg").length, 1, "common.js does not duplicate SSR brand SVG");
   assert.equal(dom.window.document.querySelector("header nav a.on")?.getAttribute("href"), "/pages");
 });
@@ -150,7 +151,7 @@ name = "Docs"
   const localDoc = localDom.window.document;
   assert.deepEqual(
     [...localDoc.querySelectorAll("header nav a")].map((a) => a.getAttribute("href")),
-    ["/", "/messages", "/analytics", "/github", "/pages", "/tickets", "/wiki"],
+    ["/", "/messages", "/analytics", "/github", "/schedules", "/pages", "/tickets", "/wiki"],
     "local-tracker /pages SSR renders /tickets and /wiki",
   );
   assert.equal(localDoc.querySelector("header nav a.on")?.getAttribute("href"), "/pages");
@@ -167,7 +168,7 @@ name = "Docs"
   );
   assert.deepEqual(
     [...localDoc.querySelectorAll("header nav a")].map((a) => a.getAttribute("href")),
-    ["/", "/messages", "/analytics", "/github", "/pages", "/tickets", "/wiki"],
+    ["/", "/messages", "/analytics", "/github", "/schedules", "/pages", "/tickets", "/wiki"],
     "common.js trackerNav does not duplicate SSR /tickets or /wiki",
   );
   assert.equal(localDoc.querySelector("header nav a.on")?.getAttribute("href"), "/pages");
@@ -189,7 +190,7 @@ name = "Docs"
   const wikiDoc = wikiDom.window.document;
   assert.deepEqual(
     [...wikiDoc.querySelectorAll("header nav a")].map((a) => a.getAttribute("href")),
-    ["/", "/messages", "/analytics", "/github", "/pages", "/wiki"],
+    ["/", "/messages", "/analytics", "/github", "/schedules", "/pages", "/wiki"],
     "wiki-only /pages SSR renders /wiki without /tickets",
   );
   assert.equal(wikiDoc.querySelector("header nav a.on")?.getAttribute("href"), "/pages");
@@ -212,7 +213,7 @@ name = "Docs"
   assert.deepEqual(wikiSummary, { wiki: true });
   assert.deepEqual(
     [...wikiDoc.querySelectorAll("header nav a")].map((a) => a.getAttribute("href")),
-    ["/", "/messages", "/analytics", "/github", "/pages", "/wiki"],
+    ["/", "/messages", "/analytics", "/github", "/schedules", "/pages", "/wiki"],
     "common.js trackerNav does not duplicate SSR /wiki on wiki-only workspace",
   );
   assert.equal(wikiDoc.querySelector("header nav a.on")?.getAttribute("href"), "/pages");

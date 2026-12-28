@@ -26,6 +26,8 @@ import { tryFailure } from "../failures.js";
 import { type Fetch, ReviewCache } from "./reviews.js";
 import { githubView, GithubTraffic, type Graphql } from "./github.js";
 import { isScheduler } from "../scheduler/state.js";
+import { isSchedulesApi, schedulesApi } from "../schedules/api.js";
+import type { RunnerOptions } from "../schedules/runner.js";
 import { isTrackerApi, servesTrackerApi, trackerApi, trackerSummary } from "../tickets/api.js";
 import { enabled as trackerEnabled } from "../tickets/store.js";
 import { enabled as wikiEnabled } from "../wiki/store.js";
@@ -463,7 +465,7 @@ const TYPES: Record<string, string> = {
   ".pdf": "application/pdf",
   ".json": "application/json; charset=utf-8",
 };
-const PAGES: Record<string, string> = { "/": "board.html", "/messages": "messages.html", "/analytics": "analytics.html", "/github": "github.html" };
+const PAGES: Record<string, string> = { "/": "board.html", "/messages": "messages.html", "/analytics": "analytics.html", "/github": "github.html", "/schedules": "schedules.html" };
 // The analytics read every transcript the fleet wrote, so one report serves every request for this long.
 const ANALYTICS_EVERY = 30_000;
 // The local tracker's tickets page, served only with one; the wiki page, only with a wiki.
@@ -566,6 +568,8 @@ export interface ServeOptions {
   // How the weekly chart reads the plan's own weekly utilization; the endpoint /usage reads, with
   // Claude Code's login, by default, and null for none.
   plan?: PlanFetch | null;
+  // Optional runner hooks for /api/schedules/:id/run (used by tests).
+  scheduleRunner?: RunnerOptions;
 }
 
 export interface Board {
@@ -653,8 +657,32 @@ export function serve(ws: Workspace, opts: ServeOptions = {}): Promise<Board> {
       (e: unknown) => json(res, 500, { ok: false, error: String((e as Error)?.message ?? e) }),
     );
 
+  const replySchedules = (res: ServerResponse, p: ReturnType<typeof schedulesApi>) =>
+    p.then(
+      (r) => (r ? json(res, r.code, r.body) : send(res, 404, "not found", "text/plain; charset=utf-8")),
+      (e: unknown) => json(res, 500, { ok: false, error: String((e as Error)?.message ?? e) }),
+    );
+
   const handle = (req: IncomingMessage, res: ServerResponse) => {
     const path = (req.url ?? "/").split("?")[0] as string;
+    if (isSchedulesApi(path)) {
+      if (req.method === "GET" || req.method === "HEAD") {
+        replySchedules(res, schedulesApi(ws, "GET", req.url ?? "/", undefined, opts.scheduleRunner));
+        return;
+      }
+      if (req.method === "POST" || req.method === "PATCH" || req.method === "DELETE") {
+        if (!sameSite(req)) return json(res, 403, { ok: false, error: "refused: not from the board" });
+        if (req.method === "DELETE") {
+          replySchedules(res, schedulesApi(ws, "DELETE", req.url ?? "/", undefined, opts.scheduleRunner));
+          return;
+        }
+        readJson(req, res, (body) => {
+          replySchedules(res, schedulesApi(ws, req.method as string, req.url ?? "/", body, opts.scheduleRunner));
+        });
+        return;
+      }
+      return send(res, 405, "method not allowed", "text/plain; charset=utf-8");
+    }
     if (req.method === "POST" && servesTrackerApi(ws, path)) {
       if (!sameSite(req)) return json(res, 403, { ok: false, error: "refused: not from the board" });
       readJson(req, res, (body) => {

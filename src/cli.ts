@@ -41,6 +41,7 @@ import { type HookName, type HookResult, HOOKS } from "./settings.js";
 import { schedule } from "./scheduler/index.js";
 import { render } from "./scheduler/launchd.js";
 import { runScheduler } from "./scheduler/run.js";
+import { runScheduleCrud, SCHEDULE_CRUD_USAGE, SCHEDULE_CRUD_VERBS } from "./schedules/cli.js";
 import { cmdStack, STACK_USAGE } from "./stacks/command.js";
 import { cmdTicket, cmdWiki, TICKET_USAGE } from "./tickets/cli.js";
 import { exportStacks, releaseForReview, slotless, startBoot } from "./stacks/engine.js";
@@ -222,6 +223,7 @@ usage: factory [--workspace <dir>] <command> [options]
                                   the board, and post an alert when the lead has not seen the
                                   human's message for N minutes (12), in the foreground under a
                                   systemd user unit
+${SCHEDULE_CRUD_USAGE}
   hook <${HOOKS.join("|")}> [...]
                                   a Claude Code hook, reading the event on stdin. The rendered
                                   settings in logs/run/ call these; nothing else needs to.
@@ -1179,7 +1181,11 @@ function cmdWatch(ws: Workspace, argv: string[]): number {
   }
 }
 
-function cmdSchedule(ws: Workspace, argv: string[]): number {
+function cmdSchedule(ws: Workspace, argv: string[]): number | Promise<number> {
+  const first = argv[0];
+  if (first && SCHEDULE_CRUD_VERBS.has(first)) {
+    return runScheduleCrud(ws, first, argv.slice(1));
+  }
   const { v, p } = args("schedule", argv, { "check-seconds": { type: "string" }, "memory-limit-mb": { type: "string" }, "unanswered-minutes": { type: "string" } }, [1, 1]);
   const verb = p[0] as string;
   if (verb !== "run" && (v["check-seconds"] !== undefined || v["memory-limit-mb"] !== undefined || v["unanswered-minutes"] !== undefined))
@@ -1202,7 +1208,7 @@ function cmdSchedule(ws: Workspace, argv: string[]): number {
     return 0;
   }
   if (verb === "install" || verb === "uninstall" || verb === "status") return schedule(ws, verb);
-  throw new UsageError(`schedule: ${pyRepr(verb)}; give render, install, uninstall, status or run`);
+  throw new UsageError(`schedule: ${pyRepr(verb)}; give render, install, uninstall, status, run, list, show, create, edit, enable, disable, delete or run-now`);
 }
 
 // The board port check binds, which is asynchronous, so this one finishes after main returns.
