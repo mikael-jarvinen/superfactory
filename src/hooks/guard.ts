@@ -1671,6 +1671,10 @@ function checkReadonly({ words: raw, writes }: Simple, ctx: GuardContext): void 
     if (pos[1] === "exec" && ["phpunit", "phpstan", "pest", "pint"].includes(tool) && !(tool === "pint" && !args.includes("--test"))) return;
   }
   if (name === "claude" && p0 === "agents") return;
+  if (name === "factory" && factoryScheduleSub(words.slice(1)) !== null) {
+    const sub = factoryScheduleSub(words.slice(1));
+    if (sub && ["list", "show", "status"].includes(sub)) return;
+  }
   refuse(`'${chars(words.join(" ")).slice(0, 60).join("")}' is not in the read-only allowlist`);
 }
 
@@ -1939,11 +1943,44 @@ function dockerImage(words: string[]): number {
   return -1;
 }
 
+// For `factory [--workspace <dir>] schedule <verb> ...`: returns the schedule subcommand verb,
+// or null when the command is not `factory schedule`.
+function factoryScheduleSub(args: string[]): string | null {
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i] as string;
+    if (a === "--workspace") { i += 2; continue; }
+    if (a.startsWith("--workspace=")) { i += 1; continue; }
+    break;
+  }
+  if (args[i] !== "schedule") return null;
+  return args[i + 1] ?? "";
+}
+
+// `factory schedule ...` is allowed cleanly in protect mode: prompt text is natural language for
+// an agent (not executed by this shell), while a scheduled `--command <shell>` is checked like crontab.
+function checkFactorySchedule(words: string[], ctx: GuardContext): void {
+  const args = words.slice(1);
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] as string;
+    if (a === "--command" && i + 1 < args.length) {
+      checkCommand(args[i + 1] as string, ctx);
+      i++;
+    } else if (a.startsWith("--command=")) {
+      checkCommand(a.slice("--command=".length), ctx);
+    }
+  }
+}
+
 function checkProtect({ words: raw, reads, stdin = [], piped = false, redirected0 = false, upstream = [] }: Simple, ctx: GuardContext): void {
   let words = stripPrefixes(raw);
   words = commandWord(words, ctx);
   if (!words.length) return;
   const name = (words[0] as string).toLowerCase();
+  if (name === "factory" && factoryScheduleSub(words.slice(1)) !== null) {
+    checkFactorySchedule(words, ctx);
+    return;
+  }
   if (name === "crontab" || name === "at" || name === "batch") checkScheduled(name, words, [...stdin, ...(piped && !redirected0 ? upstream : [])], ctx);
   // Fail closed on argv: a program the guard does not read as gh, git, ssh or a shell may still run
   // its arguments (ionice, strace, systemd-run, docker exec), so any later word that names one of

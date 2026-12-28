@@ -310,6 +310,7 @@ const BOARD_SHELL = /*BOARD_SHELL_START*/ {
     ["/messages", "Messages"],
     ["/analytics", "Analytics"],
     ["/github", "GitHub"],
+    ["/schedules", "Schedules"],
     ["/pages", "Pages"]
   ],
   "trackerLink": ["/tickets", "Backlog"],

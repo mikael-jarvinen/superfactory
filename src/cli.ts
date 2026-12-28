@@ -41,6 +41,7 @@ import { type HookName, type HookResult, HOOKS } from "./settings.js";
 import { schedule } from "./scheduler/index.js";
 import { render } from "./scheduler/launchd.js";
 import { runScheduler } from "./scheduler/run.js";
+import { runScheduleCrud, runScheduleDeliverWorker, SCHEDULE_CRUD_USAGE, SCHEDULE_CRUD_VERBS } from "./schedules/cli.js";
 import { cmdStack, STACK_USAGE } from "./stacks/command.js";
 import { cmdTicket, cmdWiki, TICKET_USAGE } from "./tickets/cli.js";
 import { exportStacks, releaseForReview, slotless, startBoot } from "./stacks/engine.js";
@@ -218,10 +219,10 @@ usage: factory [--workspace <dir>] <command> [options]
                                   logs/run/launchd/, load or unload them for this user, or show
                                   what is installed and loaded
   schedule run [--check-seconds N] [--memory-limit-mb N] [--unanswered-minutes N]
-                                  off macOS, the scheduler: run those jobs at their times, serve
-                                  the board, and post an alert when the lead has not seen the
-                                  human's message for N minutes (12), in the foreground under a
-                                  systemd user unit
+                                  the scheduler daemon (Linux and macOS): run [watchers] jobs and
+                                  user schedules at their times, serve the board, and post an alert
+                                  when the lead has not seen the human's message for N minutes (12)
+${SCHEDULE_CRUD_USAGE}
   hook <${HOOKS.join("|")}> [...]
                                   a Claude Code hook, reading the event on stdin. The rendered
                                   settings in logs/run/ call these; nothing else needs to.
@@ -1179,7 +1180,14 @@ function cmdWatch(ws: Workspace, argv: string[]): number {
   }
 }
 
-function cmdSchedule(ws: Workspace, argv: string[]): number {
+function cmdSchedule(ws: Workspace, argv: string[]): number | Promise<number> {
+  const first = argv[0];
+  if (first === "_deliver") {
+    return runScheduleDeliverWorker(ws);
+  }
+  if (first && SCHEDULE_CRUD_VERBS.has(first)) {
+    return runScheduleCrud(ws, first, argv.slice(1));
+  }
   const { v, p } = args("schedule", argv, { "check-seconds": { type: "string" }, "memory-limit-mb": { type: "string" }, "unanswered-minutes": { type: "string" } }, [1, 1]);
   const verb = p[0] as string;
   if (verb !== "run" && (v["check-seconds"] !== undefined || v["memory-limit-mb"] !== undefined || v["unanswered-minutes"] !== undefined))
@@ -1202,7 +1210,7 @@ function cmdSchedule(ws: Workspace, argv: string[]): number {
     return 0;
   }
   if (verb === "install" || verb === "uninstall" || verb === "status") return schedule(ws, verb);
-  throw new UsageError(`schedule: ${pyRepr(verb)}; give render, install, uninstall, status or run`);
+  throw new UsageError(`schedule: ${pyRepr(verb)}; give render, install, uninstall, status, run, list, show, create, edit, enable, disable, delete, run-now or tick`);
 }
 
 // The board port check binds, which is asynchronous, so this one finishes after main returns.

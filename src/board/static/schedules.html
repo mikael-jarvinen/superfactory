@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Schedules &middot; Superfactory</title>
+<link rel="stylesheet" href="/static/base.css">
+<link rel="stylesheet" href="/static/festive.css">
+<link rel="stylesheet" href="/static/schedules.css">
+<script src="/static/common.js"></script>
+</head><body>
+<header>
+  <a class="brand" href="/"><span class="mark" aria-hidden="true"></span>Superfactory</a>
+  <nav></nav>
+  <span class="pulse" id="pulse"><i></i><span id="at">connecting</span></span>
+  <button class="theme" id="theme" type="button" title="Switch theme" aria-label="Switch theme"></button>
+</header>
+<div class="wrap" id="root">
+  <div class="sched-head">
+    <div>
+      <h1>Schedules</h1>
+      <p class="sched-sub">Recurring and one-time tasks hot-reloaded by the scheduler, plus built-in system watchers.</p>
+    </div>
+    <button class="btn primary" id="btn-new" type="button">+ New Schedule</button>
+  </div>
+  <div id="toast" class="toast" hidden></div>
+  <section class="sched-section">
+    <div class="sec-head">
+      <h2>User Schedules</h2>
+      <span class="sec-meta" id="user-count"></span>
+    </div>
+    <div id="user-list" class="sched-list"><div class="boot">Loading schedules <i></i><i></i><i></i></div></div>
+  </section>
+  <section class="sched-section">
+    <div class="sec-head">
+      <h2>Built-in System Watchers</h2>
+      <span class="sec-meta" id="daemon-meta"></span>
+    </div>
+    <div id="system-list" class="sys-grid"></div>
+  </section>
+</div>
+
+<dialog id="sched-modal" class="sched-modal">
+  <form id="sched-form" method="dialog">
+    <div class="modal-head">
+      <h2 id="modal-title">New Schedule</h2>
+      <button type="button" class="icon-btn" id="modal-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="f-id" name="id">
+      <div class="field-row">
+        <label class="field grow">
+          <span>Name</span>
+          <input type="text" id="f-name" required maxlength="200" placeholder="e.g. Warren morning market brief">
+        </label>
+        <label class="field">
+          <span>Kind</span>
+          <select id="f-kind">
+            <option value="recurring">Recurring (cron)</option>
+            <option value="once">One-time</option>
+          </select>
+        </label>
+      </div>
+
+      <div id="recurring-fields">
+        <div class="field-row">
+          <label class="field grow">
+            <span>Cron (5 fields: min hour dom month dow)</span>
+            <input type="text" id="f-cron" class="mono" placeholder="30 8 * * 1-5" autocomplete="off">
+          </label>
+          <label class="field grow">
+            <span>Timezone (IANA)</span>
+            <input type="text" id="f-tz" class="mono" list="tz-list" placeholder="Europe/Helsinki" autocomplete="off">
+            <datalist id="tz-list">
+              <option value="Europe/Helsinki"></option>
+              <option value="UTC"></option>
+              <option value="Europe/London"></option>
+              <option value="Europe/Berlin"></option>
+              <option value="America/New_York"></option>
+              <option value="America/Los_Angeles"></option>
+              <option value="Asia/Tokyo"></option>
+            </datalist>
+          </label>
+        </div>
+        <div class="presets">
+          <span class="preset-label">Presets:</span>
+          <button type="button" class="chip" data-cron="30 8 * * 1-5">Weekdays 08:30</button>
+          <button type="button" class="chip" data-cron="0 9 * * *">Daily 09:00</button>
+          <button type="button" class="chip" data-cron="0 * * * *">Hourly</button>
+          <button type="button" class="chip" data-cron="0 9 * * 1">Mondays 09:00</button>
+        </div>
+        <div class="preview-box" id="cron-preview">Enter a cron expression to preview next run times.</div>
+      </div>
+
+      <div id="once-fields" hidden>
+        <label class="field">
+          <span>Run At (local time)</span>
+          <input type="datetime-local" id="f-runat" step="1">
+          <span class="muted">Must be in the future (or within the catch-up window).</span>
+        </label>
+      </div>
+
+      <div class="field-row">
+        <label class="field">
+          <span>Target Type</span>
+          <select id="f-target-type">
+            <option value="agent">Agent Prompt</option>
+            <option value="command">Shell Command</option>
+          </select>
+        </label>
+        <label class="field grow" id="agent-field">
+          <span>Target Agent</span>
+          <select id="f-agent"></select>
+        </label>
+        <label class="field">
+          <span>Catch-up Window (min)</span>
+          <input type="number" id="f-catchup" min="0" step="1" value="0" title="0 = skip missed fires outside normal tick grace">
+        </label>
+      </div>
+
+      <label class="field" id="prompt-field">
+        <span>Prompt</span>
+        <textarea id="f-prompt" rows="5" placeholder="Instructions delivered to the agent when the schedule fires..."></textarea>
+      </label>
+
+      <label class="field" id="command-field" hidden>
+        <span>Shell Command</span>
+        <input type="text" id="f-command" class="mono" placeholder="e.g. bin/sync.sh">
+      </label>
+
+      <label class="check-row">
+        <input type="checkbox" id="f-enabled" checked>
+        <span>Enabled</span>
+      </label>
+
+      <div class="form-error" id="form-error" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" id="modal-cancel">Cancel</button>
+      <button type="submit" class="btn primary" id="modal-save">Save Schedule</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/static/schedules.js"></script>
+</body></html>

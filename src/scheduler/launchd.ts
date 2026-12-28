@@ -1,4 +1,6 @@
 // The scheduler on macOS: launchd agents rendered from [watchers] and installed for this user.
+// User schedules (state/schedules/) are evaluated by `factory schedule run` on both Linux and
+// macOS (or via `factory schedule tick` for one-shot / launchd-only setups).
 //
 // Four jobs, and one per [[watchers.scripts]] entry at its every_minutes. The queue watcher, only when there is a tracker to read. The review watcher, every five
 // minutes unless [watchers] reviews_every_minutes says otherwise (0 turns it off): it runs no model,
